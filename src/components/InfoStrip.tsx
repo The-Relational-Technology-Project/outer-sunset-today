@@ -80,9 +80,14 @@ export const InfoStrip = () => {
           {isLoadingMenus ? (
             <Skeleton className="h-4 w-28" />
           ) : (
-            <span className="text-xs text-muted-foreground font-handwritten truncate">
-              Arizmendi: {arizmendi?.special_item || "No pizza today"}
-            </span>
+            <a
+              href="https://www.arizmendibakery.com/pizza"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-xs text-muted-foreground font-handwritten whitespace-normal break-words hover:underline"
+            >
+              Arizmendi: {arizmendi?.special_item || "Menu not available"}
+            </a>
           )}
         </div>
 

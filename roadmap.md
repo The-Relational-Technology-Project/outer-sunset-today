@@ -6,3 +6,6 @@
 - [x] Verify and correct the SF Philharmonic start time at its source.
 - [x] Add public pizza, school lunch, and news feeds with Neighborhood API metadata.
 - [x] Test anonymous access, filters, and live data; document endpoint paths and full-URL copying through Lovable Cloud (website paths are not proxies).
+- [x] Restore December pizza menus and fix automatic month-boundary extraction.
+- [x] Upgrade all Firecrawl callers to v2 and verify live scrape/search responses.
+- [x] Verify today's pizza on desktop/mobile; full weekly check also encountered provider request limits and unavailable source sites.

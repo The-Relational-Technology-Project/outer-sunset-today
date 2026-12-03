@@ -4,6 +4,9 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { dedupeEventList, venueKey } from "../_shared/event-identity.ts";
 import { fetchSunsetBoard } from "../_shared/sunset-board.ts";
 import { fetchDearCrisis } from "../_shared/dear-crisis.ts";
+import { corsHeaders } from "npm:@supabase/supabase-js@2/cors";
+import { FIRECRAWL_V2, readFirecrawlResponse, searchResults } from "../_shared/firecrawl.ts";
+import { fetchArizmendiMenus } from "../_shared/arizmendi.ts";
 
 // Keep any single venue from dominating the week. Distinct program titles are
 // kept first (spread across days), then repeats of the same recurring class.
@@ -15,7 +18,7 @@ function capPerVenue<T extends { title: string; location: string; event_date: st
   for (const e of events) {
     const k = venueKey(e.location || '');
     if (!byVenue.has(k)) byVenue.set(k, []);
-    byVenue.get(k)!.push(e);
+    byVenue.get(k)?.push(e);
   }
 
   const kept: T[] = [];
@@ -39,10 +42,6 @@ function capPerVenue<T extends { title: string; location: string; event_date: st
 }
 
 
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-};
 
 // Source configurations - split into primary (fast) and secondary (additional) batches
 // PRIMARY: High-priority sources that consistently have events
@@ -119,9 +118,6 @@ const SECONDARY_EVENT_PAGES = [
   { name: "Sunset Social Club", url: "https://sunsetsocialclub.org/" },
 ];
 
-const PIZZA_SOURCES = [
-  { name: "Arizmendi Bakery", url: "https://www.arizmendibakery.com/pizza", type: "menu" },
-];
 
 // Search sources - run with primary batch
 const SEARCH_SOURCES = [
@@ -157,7 +153,7 @@ function getDateRange(): { weekStart: string; weekEnd: string; weekStartDate: Da
 async function scrapeUrl(url: string, apiKey: string, waitFor = 3000, formats: string[] = ['markdown']): Promise<string | null> {
   try {
     console.log(`Scraping: ${url} (waitFor: ${waitFor}ms, formats: ${formats.join(',')})`);
-    const response = await fetch('https://api.firecrawl.dev/v1/scrape', {
+    const response = await fetch(`${FIRECRAWL_V2}/scrape`, {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${apiKey}`,
@@ -171,12 +167,7 @@ async function scrapeUrl(url: string, apiKey: string, waitFor = 3000, formats: s
       }),
     });
 
-    if (!response.ok) {
-      console.error(`Failed to scrape ${url}: ${response.status}`);
-      return null;
-    }
-
-    const data = await response.json();
+    const data = await readFirecrawlResponse(response);
     // Prefer HTML for pages with JS-rendered content (like Arizmendi calendar)
     const html = data.data?.html || data.html;
     const markdown = data.data?.markdown || data.markdown;
@@ -191,7 +182,7 @@ async function scrapeUrl(url: string, apiKey: string, waitFor = 3000, formats: s
 async function searchQuery(query: string, apiKey: string): Promise<string | null> {
   try {
     console.log(`Searching: ${query}`);
-    const response = await fetch('https://api.firecrawl.dev/v1/search', {
+    const response = await fetch(`${FIRECRAWL_V2}/search`, {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${apiKey}`,
@@ -206,14 +197,9 @@ async function searchQuery(query: string, apiKey: string): Promise<string | null
       }),
     });
 
-    if (!response.ok) {
-      console.error(`Failed to search ${query}: ${response.status}`);
-      return null;
-    }
-
-    const data = await response.json();
+    const data = await readFirecrawlResponse(response);
     // Combine all search results into one string
-    const results = data.data || [];
+    const results = searchResults(data);
     return results.map((r: any) => `Source: ${r.url}\n${r.markdown || r.description || ''}`).join('\n\n---\n\n');
   } catch (error) {
     console.error(`Error searching ${query}:`, error);
@@ -339,111 +325,6 @@ ${content}`;
 }
 
 // Extract PIZZA MENUS with AI - dedicated function for reliable extraction
-async function extractPizzaMenusWithAI(pizzaContent: string, weekStart: string, weekEnd: string): Promise<any[]> {
-  try {
-    const LOVABLE_API_KEY = Deno.env.get('LOVABLE_API_KEY');
-    if (!LOVABLE_API_KEY) {
-      console.error('LOVABLE_API_KEY not configured');
-      return [];
-    }
-
-    // Parse the date range to know which dates we need
-    const startDate = new Date(weekStart);
-    const endDate = new Date(weekEnd);
-    
-    // Dynamically determine month/year from the week start AND end date —
-    // a week can span two calendar months (e.g. Jul 26 – Aug 2), in which case
-    // the scraped content contains two calendar tables.
-    const monthNames = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
-    const wsDate = new Date(weekStart + 'T00:00:00');
-    const weDate = new Date(weekEnd + 'T00:00:00');
-    const monthName = monthNames[wsDate.getMonth()];
-    const year = wsDate.getFullYear();
-    const endMonthName = monthNames[weDate.getMonth()];
-    const endYear = weDate.getFullYear();
-    const spansMonths = monthName !== endMonthName;
-    const monthLabel = spansMonths
-      ? `${monthName} ${year} and ${endMonthName} ${endYear}`
-      : `${monthName} ${year}`;
-
-    const prompt = `Extract Arizmendi Bakery pizza menu for the week of ${weekStart} to ${weekEnd}.
-
-The content below shows a calendar table. Each cell contains a date number followed by pizza toppings.
-Format: "DAY_NUMBER<br>pizza toppings" (e.g., "27<br>roasted yellow potatoes with basil pesto")
-
-RULES:
-1. Arizmendi is CLOSED on Mondays only - skip Monday
-2. Extract pizzas for Tuesday through Sunday
-3. Dates are in ${monthLabel}. ${spansMonths ? `IMPORTANT: this week crosses a month boundary — the content contains TWO calendar tables (one per month, each with its own "Month Year" header). Use the header above each table to assign the correct month/year to its day numbers, and include days from BOTH months that fall in the date range.` : 'Use the month shown in the calendar header.'}
-4. You should find approximately 6 pizzas (Tue-Sun) within the date range
-
-
-For EACH pizza day within ${weekStart} to ${weekEnd}, create an entry:
-{
-  "restaurant": "Arizmendi Bakery",
-  "location": "1331 9th Ave, San Francisco",
-  "menu_date": "YYYY-MM-DD",
-  "special_item": "the pizza toppings exactly as written",
-  "category": "pizza",
-  "hours": "11am until sold out"
-}
-
-Return ONLY a JSON array. No explanations.
-Example: [{"restaurant": "Arizmendi Bakery", "location": "1331 9th Ave, San Francisco", "menu_date": "${weekStart}", "special_item": "roasted yellow potatoes with basil pesto", "category": "pizza", "hours": "11am until sold out"}, ...]
-
-CALENDAR CONTENT:
-${pizzaContent}`;
-
-    console.log('Calling AI for pizza menu extraction...');
-    
-    const response = await fetch('https://ai.gateway.lovable.dev/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${LOVABLE_API_KEY}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: 'google/gemini-2.5-flash',
-        messages: [
-          { role: 'system', content: 'You extract pizza menu data from calendar content. Return ONLY valid JSON array.' },
-          { role: 'user', content: prompt }
-        ],
-        temperature: 0.1,
-        max_tokens: 2048,
-      }),
-    });
-
-    if (!response.ok) {
-      console.error('AI pizza extraction failed:', await response.text());
-      return [];
-    }
-
-    const data = await response.json();
-    let jsonStr = data.choices?.[0]?.message?.content?.trim() || '[]';
-    
-    // Clean markdown code blocks
-    if (jsonStr.startsWith('```json')) jsonStr = jsonStr.slice(7);
-    if (jsonStr.startsWith('```')) jsonStr = jsonStr.slice(3);
-    if (jsonStr.endsWith('```')) jsonStr = jsonStr.slice(0, -3);
-    jsonStr = jsonStr.trim();
-
-    const menus = JSON.parse(jsonStr);
-    console.log(`AI extracted: ${menus.length} pizza menus`);
-    
-    // Validate dates are within range
-    const validMenus = (Array.isArray(menus) ? menus : []).filter((m: any) => {
-      const menuDate = new Date(m.menu_date);
-      return menuDate >= startDate && menuDate <= endDate;
-    });
-    
-    console.log(`Valid pizza menus in range: ${validMenus.length}`);
-    return validMenus;
-  } catch (error) {
-    console.error('Error in AI pizza extraction:', error);
-    return [];
-  }
-}
-
 // Import to database via bulk-import-events
 async function importToDatabase(events: any[], menus: any[]): Promise<any> {
   try {
@@ -865,44 +746,25 @@ serve(async (req) => {
 
     // Pizza content is collected separately; per-source event content is
     // collected inline below for per-source AI extraction.
-    let pizzaContent: string = '';
+    let pizzaError: string | undefined;
     const sourceResults: { name: string; success: boolean }[] = [];
 
     // Run PRIMARY sources in parallel first (critical sources)
     console.log('--- Scraping Primary Sources ---');
     
-    // Pizza scrape with retry — single critical URL, cheap to retry.
-    // When the week spans two calendar months (e.g. Jul 26 – Aug 2), the
-    // Arizmendi calendar only renders one month at a time, so scrape both
-    // months explicitly and concatenate.
-    const scrapePizzaWithRetry = async () => {
-      const startMonth = weekStart.slice(0, 7);
-      const endMonth = weekEnd.slice(0, 7);
-      const base = PIZZA_SOURCES[0];
-      const sources = startMonth === endMonth
-        ? [{ ...base, url: `${base.url}?month=${startMonth}` }]
-        : [
-            { ...base, name: `${base.name} (${startMonth})`, url: `${base.url}?month=${startMonth}` },
-            { ...base, name: `${base.name} (${endMonth})`, url: `${base.url}?month=${endMonth}` },
-          ];
-
-      const scrapeAll = () => scrapeBatch(sources, firecrawlApiKey, 10000, ['html', 'markdown']);
-      let results = await scrapeAll();
-      const tooShort = results.every(r => !r?.content || r.content.length < 500);
-      if (tooShort) {
-        console.warn(`PIZZA_SCRAPE_RETRY: first attempt returned too little content, retrying in 3s...`);
-        await new Promise((r) => setTimeout(r, 3000));
-        results = await scrapeAll();
+    const fetchPizza = async () => {
+      try {
+        return await fetchArizmendiMenus(weekStart, weekEnd);
+      } catch (error) {
+        pizzaError = error instanceof Error ? error.message : 'Pizza calendar fetch failed';
+        console.error(pizzaError);
+        return [];
       }
-      // Merge all month pages into a single logical pizza source
-      const merged = results.filter(r => r?.content).map(r => r.content).join('\n\n');
-      return [{ name: base.name, content: merged }];
     };
-
 
     const [primaryEventResults, pizzaResults, searchResults, icalResults, sfplResults, boardResult, dearCrisisResult] = await Promise.all([
       scrapeBatch(PRIMARY_EVENT_PAGES, firecrawlApiKey, 2000),
-      scrapePizzaWithRetry(),
+      fetchPizza(),
       searchBatch(SEARCH_SOURCES, firecrawlApiKey),
       Promise.all(ICAL_SOURCES.map(s => fetchIcalSource(s, weekStart, weekEnd))),
       Promise.all(SFPL_SOURCES.map(s => fetchSfplBranch(s, weekStart, weekEnd))),
@@ -951,16 +813,7 @@ serve(async (req) => {
       }
     }
 
-    // Process pizza results - keep separate for dedicated extraction
-    for (const { name, content } of pizzaResults) {
-      if (content) {
-        pizzaContent = content; // Store pizza content separately
-        sourceResults.push({ name, success: true });
-        console.log(`Pizza content length: ${content.length} chars`);
-      } else {
-        sourceResults.push({ name, success: false });
-      }
-    }
+    sourceResults.push({ name: 'Arizmendi Bakery (official calendar)', success: !pizzaError && pizzaResults.length > 0 });
 
     // Process search results (web search aggregates — keep grouped under the search name)
     for (let i = 0; i < searchResults.length; i++) {
@@ -1001,7 +854,7 @@ serve(async (req) => {
     // Cap each source's content to keep individual prompts reasonable.
     const PER_SOURCE_CAP = 30000;
 
-    const [perSourceExtractions, menus] = await Promise.all([
+    const [perSourceExtractions] = await Promise.all([
       Promise.all(perSourceContent.map(async (s) => {
         const trimmed = s.content.length > PER_SOURCE_CAP ? s.content.slice(0, PER_SOURCE_CAP) : s.content;
         const events = await extractEventsWithAI(trimmed, weekStart, weekEnd, s.name, s.url);
@@ -1010,8 +863,10 @@ serve(async (req) => {
         const stamped = events.map((e: any) => ({ ...e, source_url: e.source_url || s.url || undefined }));
         return { name: s.name, events: stamped };
       })),
-      pizzaContent ? extractPizzaMenusWithAI(pizzaContent, weekStart, weekEnd) : Promise.resolve([]),
+
     ]);
+
+    const menus = pizzaResults;
 
     // Flatten + build per-source breakdown for visibility
     const aiEvents: any[] = [];
@@ -1049,20 +904,9 @@ serve(async (req) => {
       console.log(`In-run dedupe removed ${dedupedInRun} duplicate event(s) across all sources`);
     }
 
-    // Diagnose pizza failures with a clear signal
-    let pizzaStatus = `OK — ${menus.length} menus extracted`;
-    if (!pizzaContent) {
-      pizzaStatus = `PIZZA_SCRAPE_FAILED — Firecrawl returned no content for arizmendibakery.com/pizza`;
-      console.error(pizzaStatus);
-    } else if (menus.length === 0) {
-      const hasCalendar = pizzaContent.includes('yasp-item') || pizzaContent.includes('yasp-num');
-      if (hasCalendar) {
-        pizzaStatus = `PIZZA_AI_EXTRACTION_FAILED — page scraped (${pizzaContent.length} chars, calendar markup present) but AI returned 0 menus`;
-      } else {
-        pizzaStatus = `PIZZA_SCRAPE_INCOMPLETE — page scraped (${pizzaContent.length} chars) but calendar markup missing; snippet: ${pizzaContent.slice(0, 300)}`;
-      }
-      console.error(pizzaStatus);
-    }
+    const pizzaStatus = pizzaError
+      ? `PIZZA_CALENDAR_FAILED — ${pizzaError}`
+      : `OK — ${menus.length} menus parsed from official calendar`;
 
     console.log(`Total to import: ${events.length} events (${icalEvents.length} iCal + ${aiEvents.length} AI − ${dedupedInRun} duplicate), ${menus.length} pizza menus`);
 

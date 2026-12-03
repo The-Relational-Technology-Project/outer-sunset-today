@@ -14,11 +14,10 @@ export interface DailyMenu {
 }
 
 export function useTodaysMenus() {
+  const today = formatInTimeZone(new Date(), 'America/Los_Angeles', 'yyyy-MM-dd');
   return useQuery({
-    queryKey: ['daily_menus', 'today'],
+    queryKey: ['daily_menus', 'today', today],
     queryFn: async () => {
-      const today = formatInTimeZone(new Date(), 'America/Los_Angeles', 'yyyy-MM-dd');
-      
       const { data, error } = await supabase
         .from('daily_menus')
         .select('*')

@@ -1,9 +1,7 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-};
+import { corsHeaders } from "npm:@supabase/supabase-js@2/cors";
+import { FIRECRAWL_V2, readFirecrawlResponse } from "../_shared/firecrawl.ts";
 
 serve(async (req) => {
   if (req.method === 'OPTIONS') {
@@ -36,7 +34,7 @@ serve(async (req) => {
 
     console.log('Scraping URL:', formattedUrl);
 
-    const response = await fetch('https://api.firecrawl.dev/v1/scrape', {
+    const response = await fetch(`${FIRECRAWL_V2}/scrape`, {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${apiKey}`,
@@ -51,15 +49,14 @@ serve(async (req) => {
       }),
     });
 
-    const data = await response.json();
-
     if (!response.ok) {
-      console.error('Firecrawl API error:', data);
-      return new Response(
-        JSON.stringify({ success: false, error: data.error || `Request failed with status ${response.status}` }),
-        { status: response.status, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-      );
+      const details = await response.text();
+      console.error(`Firecrawl [${response.status}]: ${details}`);
+      return new Response(JSON.stringify({ success: false, error: 'Firecrawl request failed', status: response.status, details }), {
+        status: response.status, headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
     }
+    const data = await readFirecrawlResponse(response);
 
     console.log('Scrape successful for:', formattedUrl);
     return new Response(

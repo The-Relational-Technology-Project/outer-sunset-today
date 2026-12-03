@@ -1,10 +1,8 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-};
+import { corsHeaders } from "npm:@supabase/supabase-js@2/cors";
+import { FIRECRAWL_V2, readFirecrawlResponse } from "../_shared/firecrawl.ts";
 
 const MENU_PAGE = 'https://www.sfusd.edu/services/health-wellness/nutrition-school-meals/menus';
 const NOTIFY_EMAIL = 'josh@relationaltechproject.org';
@@ -14,18 +12,15 @@ const lovableKey = Deno.env.get('LOVABLE_API_KEY')!;
 const resendKey = Deno.env.get('RESEND_API_KEY')!;
 
 async function firecrawlScrape(url: string, formats: string[]): Promise<any> {
-  const res = await fetch('https://api.firecrawl.dev/v1/scrape', {
+  const res = await fetch(`${FIRECRAWL_V2}/scrape`, {
     method: 'POST',
     headers: {
       'Authorization': `Bearer ${firecrawlKey}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ url, formats, parsePDF: true, waitFor: 4000 }),
+    body: JSON.stringify({ url, formats, waitFor: 4000 }),
   });
-  const json = await res.json();
-  if (!res.ok || !json?.success) {
-    throw new Error(`Firecrawl failed for ${url}: ${JSON.stringify(json).slice(0, 400)}`);
-  }
+  const json = await readFirecrawlResponse(res);
   return json.data;
 }
 
