@@ -20,6 +20,7 @@ export type Database = {
           created_at: string
           id: string
         }
+        ComputedFields: never
         Insert: {
           blue_date: string
           created_at?: string
@@ -41,6 +42,7 @@ export type Database = {
           name: string
           submission_type: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           email: string
@@ -71,6 +73,7 @@ export type Database = {
           restaurant: string
           special_item: string
         }
+        ComputedFields: never
         Insert: {
           category: string
           created_at?: string
@@ -102,6 +105,7 @@ export type Database = {
           id: string
           submitter_email: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string | null
           event_id?: string | null
@@ -139,6 +143,7 @@ export type Database = {
           status: string
           title: string
         }
+        ComputedFields: never
         Insert: {
           archived?: boolean
           created_at?: string
@@ -180,6 +185,7 @@ export type Database = {
           storage_path: string
           submitter_email: string | null
         }
+        ComputedFields: never
         Insert: {
           archived?: boolean
           created_at?: string
@@ -227,6 +233,7 @@ export type Database = {
           summary: string | null
           title: string
         }
+        ComputedFields: never
         Insert: {
           article_hash: string
           category?: string | null
@@ -270,6 +277,7 @@ export type Database = {
           unsubscribe_token: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           email: string
@@ -295,6 +303,7 @@ export type Database = {
           id: string
           surf_date: string
         }
+        ComputedFields: never
         Insert: {
           count?: number
           created_at?: string
@@ -316,6 +325,7 @@ export type Database = {
           role: Database["public"]["Enums"]["app_role"]
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           id?: string
@@ -346,7 +356,10 @@ export type Database = {
         Args: { feedback_type: string; item_id: string }
         Returns: undefined
       }
-      increment_surf_count: { Args: never; Returns: number }
+      increment_surf_count: {
+        Args: Record<PropertyKey, never>
+        Returns: number
+      }
       increment_update_subscriber_count: {
         Args: { update_id: string }
         Returns: undefined
