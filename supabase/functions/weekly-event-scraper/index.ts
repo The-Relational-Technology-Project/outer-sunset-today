@@ -535,7 +535,9 @@ async function fetchIcalSource(
     const html = await listRes.text();
 
     // Extract unique per-event iCal paths from the listing page.
-    const paths = Array.from(html.matchAll(/href="(\/events\/[^"?#]+\?format=ical)"/g))
+    // Squarespace names the collection after the page ("/events/...",
+    // "/event-calendar/..."), so match any site-relative per-event iCal link.
+    const paths = Array.from(html.matchAll(/href="(\/[a-z0-9-]+\/[^"?#]+\?format=ical)"/gi))
       .map(m => m[1]);
     const uniquePaths = Array.from(new Set(paths)).slice(0, 80); // safety cap
     console.log(`iCal ${source.name}: discovered ${uniquePaths.length} event links`);
