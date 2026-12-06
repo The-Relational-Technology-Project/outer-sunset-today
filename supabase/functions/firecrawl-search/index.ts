@@ -2,6 +2,7 @@ import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 
 import { corsHeaders } from "npm:@supabase/supabase-js@2/cors";
 import { FIRECRAWL_V2, readFirecrawlResponse, searchResults } from "../_shared/firecrawl.ts";
+import { isAuthorizedWrite, unauthorized } from "../_shared/auth.ts";
 
 serve(async (req) => {
   if (req.method === 'OPTIONS') {
@@ -9,7 +10,10 @@ serve(async (req) => {
   }
 
   try {
-    const { query, options } = await req.json();
+    // Spends the neighborhood's scraping credits, so it is never open.
+    const body = await req.json();
+    if (!isAuthorizedWrite(req, body)) return unauthorized(corsHeaders);
+    const { query, options } = body;
 
     if (!query) {
       return new Response(

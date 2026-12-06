@@ -9,3 +9,17 @@
 - [x] Restore December pizza menus and fix automatic month-boundary extraction.
 - [x] Upgrade all Firecrawl callers to v2 and verify live scrape/search responses.
 - [x] Verify today's pizza on desktop/mobile; full weekly check also encountered provider request limits and unavailable source sites.
+- [x] Require a key on every write and scraping endpoint (add-events, add-menus, update-event-location, firecrawl-scrape, firecrawl-search).
+- [x] Import a rolling three weeks from today instead of one Sunday-to-Sunday week; safe to run daily.
+- [x] Fix the library parser (it had been returning nothing) using the page's exact times.
+- [x] Check everything an AI reads before storing it; hold odd-looking times for review.
+- [x] Catch duplicates across venue spellings and area-wide events; fix Sunset Board titles and coverage.
+- [x] Fix flyer times saved in UTC; add Quick add (paste text, link, or photo) to the admin page.
+- [x] Events feed: Pacific "today", pagination, original-source attribution.
+- [x] Drop web-search sources; read three venue pages directly instead of through Firecrawl.
+- [ ] Change the import schedule from weekly to daily (in the backend's scheduled jobs).
+- [ ] Merge the duplicates already on the calendar from the admin Duplicates tab.
+- [ ] Store each source's own event ID so edits and cancellations at the source flow through.
+- [ ] Move remaining venue pages off Firecrawl; move the project off Lovable Cloud.
+- [ ] Carry all-day and multi-day listings (currently skipped: no start time).
+

@@ -5,25 +5,40 @@ import { dedupeEventList, venueKey } from "../_shared/event-identity.ts";
 import { fetchSunsetBoard } from "../_shared/sunset-board.ts";
 import { fetchDearCrisis } from "../_shared/dear-crisis.ts";
 import { corsHeaders } from "npm:@supabase/supabase-js@2/cors";
-import { FIRECRAWL_V2, readFirecrawlResponse, searchResults } from "../_shared/firecrawl.ts";
+import { FIRECRAWL_V2, readFirecrawlResponse } from "../_shared/firecrawl.ts";
 import { fetchArizmendiMenus } from "../_shared/arizmendi.ts";
+import { addDays, pacificToday } from "../_shared/time.ts";
+import { eventSignals, fetchPageText } from "../_shared/page-text.ts";
+import { checkExtractedEvents, parseJsonArray } from "../_shared/extracted-events.ts";
+import { aiConfigured, chat } from "../_shared/ai.ts";
+import { fetchSfplBranch } from "../_shared/sfpl.ts";
 
-// Keep any single venue from dominating the week. Distinct program titles are
+// How far ahead each run looks. The run is safe to repeat (duplicates are
+// matched, existing rows only gain missing fields), so it can run daily: new
+// listings appear within a day, and the feed always reaches three weeks out.
+const HORIZON_DAYS = 21;
+// Pacific weekdays on which venue pages (Firecrawl + AI) are read.
+const PAGE_DAYS = ['Sun', 'Wed'];
+
+// Keep any single venue from dominating a week. Distinct program titles are
 // kept first (spread across days), then repeats of the same recurring class.
 function capPerVenue<T extends { title: string; location: string; event_date: string }>(
   events: T[],
-  max: number,
+  maxPerWeek: number,
+  windowStart: string,
 ): T[] {
-  const byVenue = new Map<string, T[]>();
+  const start = new Date(`${windowStart}T12:00:00Z`).getTime();
+  const byVenueWeek = new Map<string, T[]>();
   for (const e of events) {
-    const k = venueKey(e.location || '');
-    if (!byVenue.has(k)) byVenue.set(k, []);
-    byVenue.get(k)?.push(e);
+    const week = Math.floor((new Date(`${e.event_date}T12:00:00Z`).getTime() - start) / (7 * 86400000));
+    const k = `${venueKey(e.location || '')}|${week}`;
+    if (!byVenueWeek.has(k)) byVenueWeek.set(k, []);
+    byVenueWeek.get(k)?.push(e);
   }
 
   const kept: T[] = [];
-  for (const [, list] of byVenue) {
-    if (list.length <= max) {
+  for (const [, list] of byVenueWeek) {
+    if (list.length <= maxPerWeek) {
       kept.push(...list);
       continue;
     }
@@ -36,22 +51,26 @@ function capPerVenue<T extends { title: string; location: string; event_date: st
       if (seenTitles.has(t)) repeats.push(e);
       else { seenTitles.add(t); firsts.push(e); }
     }
-    kept.push(...[...firsts, ...repeats].slice(0, max));
+    kept.push(...[...firsts, ...repeats].slice(0, maxPerWeek));
   }
   return kept;
 }
 
+// Source configurations - split into primary (fast) and secondary (additional) batches.
+// `direct: true` marks pages whose listing is in the plain HTML: we read those
+// ourselves and only fall back to the Firecrawl renderer when that comes back
+// thin or yields no events. Pages that build their listing in the browser, or
+// refuse automated fetches, still go through Firecrawl.
+interface PageSource { name: string; url: string; direct?: boolean }
 
-
-// Source configurations - split into primary (fast) and secondary (additional) batches
 // PRIMARY: High-priority sources that consistently have events
-const PRIMARY_EVENT_PAGES = [
+const PRIMARY_EVENT_PAGES: PageSource[] = [
   { name: "Richmond Sunset News Announcements", url: "https://richmondsunsetnews.com/" },
   { name: "Civic Joy Fund Cleanups", url: "https://www.mobilize.us/civicjoyfund/" },
   { name: "Blackbird Cafe", url: "https://blackbirdsf.com/pages/events" },
   { name: "Sealevel Studio", url: "https://sealevelsf.com/pages/events" },
   { name: "Outer Village", url: "https://www.outervillagesf.com/book-a-class" },
-  { name: "Inner Sunset Park Neighbors", url: "https://www.inner-sunset.org/events-2/" },
+  { name: "Inner Sunset Park Neighbors", url: "https://www.inner-sunset.org/events-2/", direct: true },
 ];
 
 // Sources that only list their own venue. Location is forced to this value
@@ -62,9 +81,9 @@ const VENUE_LOCKED_SOURCES: Record<string, string> = {
   "Blackbird Cafe": "Black Bird Bookstore",
 };
 
-// SFPL branch listings are server-rendered with a stable markup pattern, so we
-// parse them directly instead of routing them through Firecrawl + AI (which
-// kept returning zero library events). 46 = Ortega, 57 = Richmond.
+// SFPL branch listings are server-rendered and carry exact machine-readable
+// times, so they are parsed directly (see _shared/sfpl.ts), never through AI.
+// 46 = Ortega, 57 = Richmond.
 const SFPL_SOURCES = [
   {
     name: "Ortega Library",
@@ -102,13 +121,13 @@ const ICAL_SOURCES = [
 ];
 
 // SECONDARY: Additional sources, run after primary completes
-const SECONDARY_EVENT_PAGES = [
+const SECONDARY_EVENT_PAGES: PageSource[] = [
   { name: "Outer Sunset Neighbors", url: "https://sunsetneighbors.org/events/" },
   { name: "Java Beach Cafe", url: "https://www.javabeachcafe.com/events" },
   { name: "Ocean Plant", url: "https://www.oceanplantsf.com/events" },
   { name: "Case for Making", url: "https://caseformaking.com/pages/cfm-art-room" },
-  { name: "Sunset Commons", url: "https://www.eventbrite.com/o/sunset-commons-91470249863" },
-  { name: "Sunset Mercantile", url: "https://sunsetmercantilesf.com/" },
+  { name: "Sunset Commons", url: "https://www.eventbrite.com/o/sunset-commons-91470249863", direct: true },
+  { name: "Sunset Mercantile", url: "https://sunsetmercantilesf.com/", direct: true },
   { name: "4-Star Theater Popcorn Palace", url: "https://4-star-movies.com/popcorn-palace" },
   { name: "Dance Garden SF", url: "https://www.dancegardensf.com/" },
   { name: "SF Nature Education", url: "https://www.sfnature.org/" },
@@ -119,34 +138,17 @@ const SECONDARY_EVENT_PAGES = [
 ];
 
 
-// Search sources - run with primary batch
-const SEARCH_SOURCES = [
-  { name: "Outer Sunset Farmers Market", query: "Outer Sunset Farmers Market San Francisco schedule" },
-  { name: "Funcheap SF Sunset Events", query: "Funcheap SF Outer Sunset community events this week" },
-];
+// Web searches used to run here too (farmers market, Funcheap). They are gone:
+// a search result is the least reliable thing to hand a model, and the market
+// already arrives as structured data from Sunset Board.
 
-// Get date range: This Sunday through next Sunday
-function getDateRange(): { weekStart: string; weekEnd: string; weekStartDate: Date; weekEndDate: Date } {
-  const now = new Date();
-  const dayOfWeek = now.getDay(); // 0 = Sunday
-  
-  // Get this Sunday (today if Sunday, or the upcoming Sunday)
-  const weekStartDate = new Date(now);
-  if (dayOfWeek !== 0) {
-    // If not Sunday, this should be "this Sunday" which is the start
-    // But since we run ON Sunday, dayOfWeek should be 0
-    weekStartDate.setDate(now.getDate() - dayOfWeek);
-  }
-  weekStartDate.setHours(0, 0, 0, 0);
-  
-  // Get next Sunday (7 days later)
-  const weekEndDate = new Date(weekStartDate);
-  weekEndDate.setDate(weekStartDate.getDate() + 7);
-  
-  const weekStart = weekStartDate.toISOString().split('T')[0];
-  const weekEnd = weekEndDate.toISOString().split('T')[0];
-  
-  return { weekStart, weekEnd, weekStartDate, weekEndDate };
+// Import window: today (Pacific) through HORIZON_DAYS ahead. `weekEnd` is
+// exclusive everywhere (structured feeds, AI checks), so no source sees a
+// different range than another.
+function getDateRange(days = HORIZON_DAYS): { weekStart: string; weekEnd: string; lastDay: string } {
+  const weekStart = pacificToday();
+  const weekEnd = addDays(weekStart, days);
+  return { weekStart, weekEnd, lastDay: addDays(weekEnd, -1) };
 }
 
 // Scrape a single URL using Firecrawl
@@ -178,35 +180,6 @@ async function scrapeUrl(url: string, apiKey: string, waitFor = 3000, formats: s
   }
 }
 
-// Search using Firecrawl
-async function searchQuery(query: string, apiKey: string): Promise<string | null> {
-  try {
-    console.log(`Searching: ${query}`);
-    const response = await fetch(`${FIRECRAWL_V2}/search`, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        query,
-        limit: 3,
-        lang: 'en',
-        country: 'us',
-        scrapeOptions: { formats: ['markdown'] },
-      }),
-    });
-
-    const data = await readFirecrawlResponse(response);
-    // Combine all search results into one string
-    const results = searchResults(data);
-    return results.map((r: any) => `Source: ${r.url}\n${r.markdown || r.description || ''}`).join('\n\n---\n\n');
-  } catch (error) {
-    console.error(`Error searching ${query}:`, error);
-    return null;
-  }
-}
-
 // Extract EVENTS with AI — called per-source so individual venues don't get
 // drowned out in a giant aggregate prompt, and so relative dates ("Today",
 // "Tomorrow") can be anchored to the actual scrape date.
@@ -218,9 +191,8 @@ async function extractEventsWithAI(
   sourceUrl = ''
 ): Promise<any[]> {
   try {
-    const LOVABLE_API_KEY = Deno.env.get('LOVABLE_API_KEY');
-    if (!LOVABLE_API_KEY) {
-      console.error('LOVABLE_API_KEY not configured');
+    if (!aiConfigured()) {
+      console.error('No AI key configured');
       return [];
     }
 
@@ -250,14 +222,14 @@ async function extractEventsWithAI(
 
 SOURCE: ${sourceName}${sourceUrl ? ` (${sourceUrl})` : ''}
 SCRAPE DATE (Pacific Time): ${todayPT}
-DATE RANGE (only return events whose date falls inside): ${weekStart} to ${weekEnd}
+DATE RANGE (only return events whose date falls inside, both ends included): ${weekStart} to ${addDays(weekEnd, -1)}
 CURRENT YEAR: ${todayPT.slice(0, 4)}
 
 ${hint ? `SOURCE-SPECIFIC HINT: ${hint}\n` : ''}For each EVENT, extract:
 - title: Event name (clean, concise)
 - location: The venue named in the content for THIS event. Never guess or borrow a venue from another source; if the content names none, use the source's own venue. (Write "Sealevel", not "Sealevel Studio".)
 - event_date: YYYY-MM-DD format (resolve "Today"/"Tomorrow" using the SCRAPE DATE above)
-- start_time: HH:MM (24-hour, Pacific Time)
+- start_time: HH:MM (24-hour, Pacific Time), exactly as the content states it. If the content gives no start time for an event, set start_time to null. Never guess or fill in a typical time.
 - end_time: HH:MM if available (optional)
 - description: 1-2 sentence description
 - event_type: One of: community, food, music, wellness, outdoor, art, family, market, volunteer
@@ -279,40 +251,16 @@ ${content}`;
 
     console.log(`Calling AI for event extraction [${sourceName}, ${content.length} chars]...`);
 
-    const response = await fetch('https://ai.gateway.lovable.dev/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${LOVABLE_API_KEY}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: 'google/gemini-2.5-flash',
-        messages: [
-          { role: 'system', content: 'You extract events from web content. Always respond with valid JSON array only.' },
-          { role: 'user', content: prompt }
-        ],
-        temperature: 0.1,
-        max_tokens: 8192,
-      }),
-    });
-
-    if (!response.ok) {
-      console.error(`AI event extraction failed [${sourceName}]:`, await response.text());
-      return [];
-    }
-
-    const data = await response.json();
-    let jsonStr = data.choices?.[0]?.message?.content?.trim() || '[]';
-
-    // Clean markdown code blocks
-    if (jsonStr.startsWith('```json')) jsonStr = jsonStr.slice(7);
-    if (jsonStr.startsWith('```')) jsonStr = jsonStr.slice(3);
-    if (jsonStr.endsWith('```')) jsonStr = jsonStr.slice(0, -3);
-    jsonStr = jsonStr.trim();
-
-    const events = JSON.parse(jsonStr);
-    console.log(`AI extracted [${sourceName}]: ${Array.isArray(events) ? events.length : 0} events`);
-    if (!Array.isArray(events)) return [];
+    const { text: reply } = await chat([
+      { role: 'system', content: 'You extract events from web content. Always respond with valid JSON array only.' },
+      { role: 'user', content: prompt },
+    ], { temperature: 0.1, max_tokens: 16000 });
+    const parsed = parseJsonArray(reply || '[]');
+    // Nothing a model returns is trusted as-is: dates must fall in the window,
+    // times must be real clock times, and odd-looking ones wait for a person.
+    const { events, rejected } = checkExtractedEvents(parsed, weekStart, weekEnd);
+    console.log(`AI extracted [${sourceName}]: ${events.length} events kept, ${rejected.length} rejected`);
+    if (rejected.length) console.log(`Rejected [${sourceName}]:`, JSON.stringify(rejected.slice(0, 20)));
     // Single-venue sources: the venue comes from the source, never from the AI.
     // (The AI used to copy the prompt's "Sealevel" example onto Outer Village classes.)
     const locked = VENUE_LOCKED_SOURCES[sourceName];
@@ -367,6 +315,7 @@ async function sendNotificationEmail(
 
     const eventsInserted = results.events?.inserted || 0;
     const eventsSkipped = results.events?.skipped || 0;
+    const eventsPending = results.events?.pending || 0;
     const menusInserted = results.menus?.inserted || 0;
     const menusUpdated = results.menus?.updated || 0;
     const errors = [
@@ -386,13 +335,14 @@ async function sendNotificationEmail(
       : '';
 
     const html = `
-      <h2>Weekly Event Import Complete</h2>
+      <h2>Event Import Complete</h2>
       <p><strong>Date Range:</strong> ${weekStart} to ${weekEnd}</p>
 
       <h3>Summary</h3>
       <ul>
         <li>Events added: <strong>${eventsInserted}</strong></li>
-        <li>Events skipped (duplicates): ${eventsSkipped}</li>
+        <li>Events already listed (matched, not added twice): ${eventsSkipped}</li>
+        <li${eventsPending > 0 ? ' style="color:#b00"' : ''}>Held for your review (odd-looking times): <strong>${eventsPending}</strong></li>
         <li>Pizza menus inserted: <strong>${menusInserted}</strong></li>
         <li>Pizza menus updated: ${menusUpdated}</li>
       </ul>
@@ -407,7 +357,7 @@ async function sendNotificationEmail(
         </ul>
       ` : ''}
 
-      <p><a href="https://outersunset.today/calendar">View Calendar</a></p>
+      <p><a href="https://outersunset.today/calendar">View Calendar</a> · <a href="https://outersunset.today/admin">Review pending and duplicates</a></p>
     `;
 
     await fetch(`${supabaseUrl}/functions/v1/send-notification-email`, {
@@ -415,7 +365,7 @@ async function sendNotificationEmail(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         type: 'import',
-        data: { subject: `Weekly Import: ${eventsInserted} events, ${menusInserted + menusUpdated} menus`, html }
+        data: { subject: `Event import: ${eventsInserted} new events, ${menusInserted + menusUpdated} menus`, html }
       }),
     });
     
@@ -425,34 +375,26 @@ async function sendNotificationEmail(
   }
 }
 
-// Helper to run scrapes in parallel batches
-async function scrapeBatch(
-  sources: { name: string; url: string; type?: string }[],
-  apiKey: string,
+// Read each page: directly when the source is marked `direct` and the text
+// looks like a listing, otherwise through Firecrawl (when a key is configured).
+async function readPages(
+  sources: PageSource[],
+  apiKey: string | undefined,
   waitFor = 3000,
-  formats: string[] = ['markdown']
-): Promise<{ name: string; content: string | null }[]> {
-  const results = await Promise.all(
+): Promise<{ name: string; url: string; content: string | null; via: 'direct' | 'firecrawl' | 'none' }[]> {
+  return await Promise.all(
     sources.map(async (source) => {
-      const content = await scrapeUrl(source.url, apiKey, waitFor, formats);
-      return { name: source.name, content };
+      if (source.direct) {
+        const text = await fetchPageText(source.url);
+        if (text && eventSignals(text) >= 2) {
+          return { name: source.name, url: source.url, content: text, via: 'direct' as const };
+        }
+      }
+      if (!apiKey) return { name: source.name, url: source.url, content: null, via: 'none' as const };
+      const content = await scrapeUrl(source.url, apiKey, waitFor);
+      return { name: source.name, url: source.url, content, via: content ? 'firecrawl' as const : 'none' as const };
     })
   );
-  return results;
-}
-
-// Helper to run searches in parallel
-async function searchBatch(
-  sources: { name: string; query: string }[],
-  apiKey: string
-): Promise<{ name: string; content: string | null }[]> {
-  const results = await Promise.all(
-    sources.map(async (source) => {
-      const content = await searchQuery(source.query, apiKey);
-      return { name: source.name, content };
-    })
-  );
-  return results;
 }
 
 // --- iCal (RFC 5545) support ---------------------------------------------------
@@ -632,93 +574,6 @@ async function fetchIcalSource(
   }
 }
 
-// --- SFPL branch listings -----------------------------------------------------
-// sfpl.org renders each program as an <article class="event ..."> with a
-// "Weekday, M/D/YYYY, HH:MM - HH:MM" range and an <h2 class="event__title">.
-// Parsing it directly is deterministic and cannot be lost to AI truncation.
-function decodeEntities(s: string): string {
-  return s
-    .replace(/&amp;/g, '&')
-    .replace(/&#39;|&apos;/g, "'")
-    .replace(/&quot;/g, '"')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&[a-z]+;/gi, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function sfplEventType(title: string, topics: string): string {
-  const t = `${title} ${topics}`.toLowerCase();
-  if (/storytime|babies|toddler|families|chess|trinket|puppy|teen/.test(t)) return 'family';
-  if (/meditation|fitness|wellness|health|yoga/.test(t)) return 'wellness';
-  if (/music|performance|jazz|dance/.test(t)) return 'music';
-  if (/knitting|craft|art|creative|book club|reading|writ/.test(t)) return 'art';
-  return 'community';
-}
-
-async function fetchSfplBranch(
-  source: { name: string; url: string; location: string },
-  weekStart: string,
-  weekEnd: string,
-): Promise<{ name: string; events: any[]; success: boolean }> {
-  try {
-    const res = await fetch(source.url, {
-      headers: { 'User-Agent': 'OuterSunsetToday/1.0 (outersunset.today)' },
-    });
-    if (!res.ok) {
-      console.error(`SFPL fetch failed ${source.name}: ${res.status}`);
-      return { name: source.name, events: [], success: false };
-    }
-    const html = await res.text();
-    const articles = html.match(/<article[^>]*class="[^"]*\bevent\b[^"]*"[\s\S]*?<\/article>/g) || [];
-    console.log(`SFPL ${source.name}: ${articles.length} article blocks`);
-
-    const events: any[] = [];
-    for (const block of articles) {
-      const dateMatch = block.match(
-        /class="date-display-range">([^<]+)<|class="date-display-single">([^<]+)</,
-      );
-      const titleMatch = block.match(/class="event__title"[\s\S]*?<a[^>]*>\s*<span>([\s\S]*?)<\/span>/);
-      const hrefMatch = block.match(/class="event__title"[\s\S]*?<a href="([^"]+)"/);
-      if (!dateMatch || !titleMatch) continue;
-
-      const raw = decodeEntities(dateMatch[1] || dateMatch[2] || '');
-      // "Monday, 9/21/2026, 10:30 - 11:00"
-      const parts = raw.match(/(\d{1,2})\/(\d{1,2})\/(\d{4}),\s*(\d{1,2}):(\d{2})(?:\s*-\s*(\d{1,2}):(\d{2}))?/);
-      if (!parts) continue;
-
-      const [, mo, day, yr, sh, sm, eh, em] = parts;
-      const event_date = `${yr}-${mo.padStart(2, '0')}-${day.padStart(2, '0')}`;
-      if (event_date < weekStart || event_date >= weekEnd) continue;
-
-      const title = decodeEntities(titleMatch[1]);
-      const topics = decodeEntities(
-        (block.match(/field--name-field-event-topic[\s\S]*?<\/div>\s*<\/div>/) || [''])[0].replace(/<[^>]+>/g, ' '),
-      );
-
-      events.push({
-        title,
-        location: source.location,
-        event_date,
-        start_time: `${sh.padStart(2, '0')}:${sm}`,
-        end_time: eh ? `${eh.padStart(2, '0')}:${em}` : undefined,
-        description: `Free program at the ${source.name.replace(' Library', '')} branch of the San Francisco Public Library.`,
-        event_type: sfplEventType(title, topics),
-        source_url: hrefMatch ? `https://sfpl.org${hrefMatch[1]}` : source.url,
-      });
-    }
-
-    console.log(`SFPL ${source.name}: ${events.length} events in range`);
-    return { name: source.name, events, success: articles.length > 0 };
-  } catch (err) {
-    console.error(`SFPL error ${source.name}:`, err);
-    return { name: source.name, events: [], success: false };
-  }
-}
-
-
 // --- Run-wide dedupe ----------------------------------------------------------
 // Uses the shared fuzzy matcher (canonical venue + date + start-time window +
 // normalized title overlap) so the same event coming from an iCal feed, a
@@ -733,25 +588,32 @@ serve(async (req) => {
     return new Response(null, { headers: corsHeaders });
   }
 
-  console.log('=== Weekly Event Scraper Started ===');
-  
+  console.log('=== Event Scraper Started ===');
+
   try {
-    const firecrawlApiKey = Deno.env.get('FIRECRAWL_API_KEY');
-    if (!firecrawlApiKey) {
-      throw new Error('FIRECRAWL_API_KEY not configured');
-    }
+    // Firecrawl is now a fallback renderer, not a requirement: without a key
+    // the structured feeds and directly readable pages still import.
+    const firecrawlApiKey = Deno.env.get('FIRECRAWL_API_KEY') || undefined;
+    if (!firecrawlApiKey) console.warn('FIRECRAWL_API_KEY not configured: browser-rendered pages will be skipped');
 
-    const { weekStart, weekEnd } = getDateRange();
-    console.log(`Processing week: ${weekStart} to ${weekEnd}`);
+    // Optional ?days=N (1-35) for a one-off shorter or longer window.
+    const daysParam = parseInt(new URL(req.url).searchParams.get('days') || '', 10);
+    const days = Number.isFinite(daysParam) && daysParam >= 1 && daysParam <= 35 ? daysParam : HORIZON_DAYS;
+    const { weekStart, weekEnd, lastDay } = getDateRange(days);
+    console.log(`Import window: ${weekStart} through ${lastDay} (${days} days)`);
 
-    // Pizza content is collected separately; per-source event content is
-    // collected inline below for per-source AI extraction.
+    // Feeds (iCal, Sunset Board, library, pizza) are free to read and run
+    // every time. Venue pages cost scraping credits and an AI call each, and
+    // change slowly, so on a daily schedule they are read on Sundays and
+    // Wednesdays only. ?pages=all forces them, ?pages=none skips them.
+    const pagesParam = new URL(req.url).searchParams.get('pages');
+    const weekdayPT = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', weekday: 'short' }).format(new Date());
+    const readVenuePages = pagesParam === 'all' || (pagesParam !== 'none' && PAGE_DAYS.includes(weekdayPT));
+    console.log(`Venue pages: ${readVenuePages ? 'reading' : `skipped today (${weekdayPT})`}`);
+
     let pizzaError: string | undefined;
-    const sourceResults: { name: string; success: boolean }[] = [];
+    const sourceResults: { name: string; success: boolean; via?: string }[] = [];
 
-    // Run PRIMARY sources in parallel first (critical sources)
-    console.log('--- Scraping Primary Sources ---');
-    
     const fetchPizza = async () => {
       try {
         return await fetchArizmendiMenus(weekStart, weekEnd);
@@ -762,10 +624,10 @@ serve(async (req) => {
       }
     };
 
-    const [primaryEventResults, pizzaResults, searchResults, icalResults, sfplResults, boardResult, dearCrisisResult] = await Promise.all([
-      scrapeBatch(PRIMARY_EVENT_PAGES, firecrawlApiKey, 2000),
+    console.log('--- Reading sources ---');
+    const [primaryPages, pizzaResults, icalResults, sfplResults, boardResult, dearCrisisResult] = await Promise.all([
+      readVenuePages ? readPages(PRIMARY_EVENT_PAGES, firecrawlApiKey, 2000) : Promise.resolve([]),
       fetchPizza(),
-      searchBatch(SEARCH_SOURCES, firecrawlApiKey),
       Promise.all(ICAL_SOURCES.map(s => fetchIcalSource(s, weekStart, weekEnd))),
       Promise.all(SFPL_SOURCES.map(s => fetchSfplBranch(s, weekStart, weekEnd))),
       // Sunset Board: scanned neighborhood flyers via its iCal feed (no AI).
@@ -774,11 +636,7 @@ serve(async (req) => {
       fetchDearCrisis(weekStart, weekEnd),
     ]);
 
-    // Collected per-source { name, url, content } so we can extract per source
-    // (no aggregate truncation, focused prompts, per-source visibility).
-    const perSourceContent: { name: string; url: string; content: string }[] = [];
-
-    // Collect iCal events directly (no AI). Track source success.
+    // Structured sources: parsed directly, no AI involved.
     const icalEvents: any[] = [];
     for (const r of icalResults) {
       sourceResults.push({ name: `${r.name} (iCal)`, success: r.success });
@@ -788,83 +646,49 @@ serve(async (req) => {
     icalEvents.push(...boardResult.events);
     sourceResults.push({ name: 'Dear Crisis (feed)', success: dearCrisisResult.success });
     icalEvents.push(...dearCrisisResult.events);
-    console.log(`iCal sources contributed ${icalEvents.length} events (incl. ${boardResult.events.length} Sunset Board)`);
+    console.log(`Feeds contributed ${icalEvents.length} events (incl. ${boardResult.events.length} Sunset Board)`);
 
-    // Collect SFPL branch programs (direct HTML parse, no AI).
     const sfplEvents: any[] = [];
     for (const r of sfplResults) {
       sourceResults.push({ name: `${r.name} (SFPL)`, success: r.success });
       sfplEvents.push(...r.events);
-      if (r.events.length === 0) {
-        console.warn(`SFPL_EMPTY: ${r.name} returned 0 events in range`);
-      }
+      if (r.events.length === 0) console.warn(`SFPL_EMPTY: ${r.name} returned 0 events in range`);
     }
     console.log(`SFPL sources contributed ${sfplEvents.length} events`);
 
-    // Process primary event results
-    for (let i = 0; i < primaryEventResults.length; i++) {
-      const { name, content } = primaryEventResults[i];
-      const url = PRIMARY_EVENT_PAGES[i].url;
-      if (content) {
-        perSourceContent.push({ name, url, content });
-        sourceResults.push({ name, success: true });
-      } else {
-        sourceResults.push({ name, success: false });
-      }
-    }
-
     sourceResults.push({ name: 'Arizmendi Bakery (official calendar)', success: !pizzaError && pizzaResults.length > 0 });
 
-    // Process search results (web search aggregates — keep grouped under the search name)
-    for (let i = 0; i < searchResults.length; i++) {
-      const { name, content } = searchResults[i];
-      if (content) {
-        perSourceContent.push({ name: `${name} (search)`, url: '', content });
-        sourceResults.push({ name, success: true });
-      } else {
-        sourceResults.push({ name, success: false });
-      }
-    }
-
-    // Run SECONDARY sources after primary completes
-    console.log('--- Scraping Secondary Sources ---');
-    const secondaryEventResults = await scrapeBatch(SECONDARY_EVENT_PAGES, firecrawlApiKey, 2000);
-
-    for (let i = 0; i < secondaryEventResults.length; i++) {
-      const { name, content } = secondaryEventResults[i];
-      const url = SECONDARY_EVENT_PAGES[i].url;
-      if (content) {
-        perSourceContent.push({ name, url, content });
-        sourceResults.push({ name, success: true });
-      } else {
-        sourceResults.push({ name, success: false });
-      }
-    }
+    // Secondary pages run after the primary batch to stay under provider rate limits.
+    const secondaryPages = readVenuePages ? await readPages(SECONDARY_EVENT_PAGES, firecrawlApiKey, 2000) : [];
+    const pages = [...primaryPages, ...secondaryPages];
+    for (const p of pages) sourceResults.push({ name: p.name, success: !!p.content, via: p.via });
 
     const successfulSources = sourceResults.filter(s => s.success).length;
     const totalSources = sourceResults.length;
-    console.log(`Scraped ${successfulSources}/${totalSources} sources successfully`);
+    const directCount = pages.filter(p => p.via === 'direct').length;
+    console.log(`Read ${successfulSources}/${totalSources} sources (${directCount} pages read directly, ${pages.filter(p => p.via === 'firecrawl').length} via Firecrawl)`);
 
-    // Extract events PER SOURCE in parallel — eliminates the aggregate-truncation
-    // bottleneck that was causing individual venues (Black Bird, Sunset Commons)
-    // to get lost in a 60k-char blob. Each call gets a focused prompt with
-    // source-specific hints + the scrape date for relative-date resolution.
+    // Extract events PER SOURCE in parallel: focused prompts, per-source
+    // visibility, no aggregate truncation.
     console.log('--- Extracting with AI (per-source) ---');
-
-    // Cap each source's content to keep individual prompts reasonable.
     const PER_SOURCE_CAP = 30000;
 
-    const [perSourceExtractions] = await Promise.all([
-      Promise.all(perSourceContent.map(async (s) => {
-        const trimmed = s.content.length > PER_SOURCE_CAP ? s.content.slice(0, PER_SOURCE_CAP) : s.content;
-        const events = await extractEventsWithAI(trimmed, weekStart, weekEnd, s.name, s.url);
-        // Stamp provenance: AI extraction doesn't return URLs, so attribute each
-        // event to the source page it was scraped from.
-        const stamped = events.map((e: any) => ({ ...e, source_url: e.source_url || s.url || undefined }));
-        return { name: s.name, events: stamped };
-      })),
-
-    ]);
+    const perSourceExtractions = await Promise.all(pages.filter(p => p.content).map(async (p) => {
+      let via = p.via;
+      let events = await extractEventsWithAI(p.content!.slice(0, PER_SOURCE_CAP), weekStart, weekEnd, p.name, p.url);
+      // A direct read that produced nothing may just be a page that fills its
+      // listing in the browser. Give the renderer one try before calling it empty.
+      if (events.length === 0 && p.via === 'direct' && firecrawlApiKey) {
+        const rendered = await scrapeUrl(p.url, firecrawlApiKey, 2000);
+        if (rendered) {
+          events = await extractEventsWithAI(rendered.slice(0, PER_SOURCE_CAP), weekStart, weekEnd, p.name, p.url);
+          via = 'firecrawl';
+        }
+      }
+      // Stamp provenance: attribute each event to the page it was read from.
+      const stamped = events.map((e: any) => ({ ...e, source_url: e.source_url || p.url || undefined }));
+      return { name: p.name, events: stamped, via };
+    }));
 
     const menus = pizzaResults;
 
@@ -872,13 +696,13 @@ serve(async (req) => {
     const aiEvents: any[] = [];
     const sourceBreakdown: { name: string; count: number }[] = [];
     for (const r of perSourceExtractions) {
-      sourceBreakdown.push({ name: r.name, count: r.events.length });
+      sourceBreakdown.push({ name: `${r.name} (${r.via === 'direct' ? 'read directly' : 'Firecrawl'})`, count: r.events.length });
       aiEvents.push(...r.events);
-      if (r.events.length === 0) {
-        console.warn(`EXTRACTION_EMPTY: source "${r.name}" returned 0 events`);
-      }
+      if (r.events.length === 0) console.warn(`EXTRACTION_EMPTY: source "${r.name}" returned 0 events`);
     }
-    // Add iCal + SFPL breakdown
+    for (const p of pages.filter(p => !p.content)) {
+      sourceBreakdown.push({ name: `${p.name} (could not be read)`, count: 0 });
+    }
     for (const r of icalResults) {
       sourceBreakdown.push({ name: `${r.name} (iCal)`, count: r.events.length });
     }
@@ -889,15 +713,15 @@ serve(async (req) => {
     }
 
     // Representativeness guard: one venue's recurring class schedule (Outer
-    // Village, in practice) used to flood the week and crowd out everything
-    // else. Cap how many events a single venue can contribute from the AI
-    // sources, preferring distinct programs over repeats of the same class.
-    const cappedAiEvents = capPerVenue(aiEvents, 6);
+    // Village, in practice) used to flood the calendar. Cap what a single
+    // venue contributes per week from AI sources, preferring distinct programs.
+    const cappedAiEvents = capPerVenue(aiEvents, 6, weekStart);
     if (cappedAiEvents.length < aiEvents.length) {
       console.log(`Venue cap trimmed ${aiEvents.length - cappedAiEvents.length} repeat listing(s)`);
     }
 
-    // Merge AI-extracted events with iCal- and SFPL-derived events, then dedupe
+    // Structured sources go first so they win ties: when the same event also
+    // came from an AI-read page, the feed's title, time, and link are kept.
     const mergedEvents = [...icalEvents, ...sfplEvents, ...cappedAiEvents];
     const { unique: events, dropped: dedupedInRun } = dedupeEvents(mergedEvents);
     if (dedupedInRun > 0) {
@@ -908,18 +732,29 @@ serve(async (req) => {
       ? `PIZZA_CALENDAR_FAILED — ${pizzaError}`
       : `OK — ${menus.length} menus parsed from official calendar`;
 
-    console.log(`Total to import: ${events.length} events (${icalEvents.length} iCal + ${aiEvents.length} AI − ${dedupedInRun} duplicate), ${menus.length} pizza menus`);
+    console.log(`Total to import: ${events.length} events (${icalEvents.length + sfplEvents.length} structured + ${cappedAiEvents.length} AI − ${dedupedInRun} duplicate), ${menus.length} pizza menus`);
 
-    // Import to database
     console.log('--- Importing to Database ---');
     const importResults = await importToDatabase(events, menus);
 
-    // Send notification email (include pizza diagnostic + per-source breakdown)
-    await sendNotificationEmail(importResults, weekStart, weekEnd, pizzaStatus, sourceBreakdown);
+    // A daily run that found nothing new shouldn't email anyone. Write when
+    // something changed, something needs review, or something broke.
+    const inserted = importResults?.events?.inserted || 0;
+    const pending = importResults?.events?.pending || 0;
+    const hadErrors = !!importResults?.error || (importResults?.events?.errors?.length || 0) > 0 ||
+      (importResults?.menus?.errors?.length || 0) > 0 || !!pizzaError;
+    const unreadable = sourceResults.filter(s => !s.success).length;
+    const isSundayPT = weekdayPT === 'Sun';
+    if (inserted > 0 || pending > 0 || hadErrors || (isSundayPT && unreadable > 0)) {
+      await sendNotificationEmail(importResults, weekStart, lastDay, pizzaStatus, sourceBreakdown);
+    } else {
+      console.log('Nothing new and nothing wrong: no notification email sent');
+    }
 
     const response = {
       success: true,
-      dateRange: { weekStart, weekEnd },
+      dateRange: { from: weekStart, through: lastDay },
+      venuePagesRead: readVenuePages,
       sources: {
         total: totalSources,
         successful: successfulSources,
@@ -932,7 +767,7 @@ serve(async (req) => {
       imported: importResults,
     };
 
-    console.log('=== Weekly Event Scraper Complete ===');
+    console.log('=== Event Scraper Complete ===');
     console.log(JSON.stringify(response, null, 2));
 
     return new Response(
@@ -941,7 +776,7 @@ serve(async (req) => {
     );
 
   } catch (error) {
-    console.error('Weekly scraper error:', error);
+    console.error('Event scraper error:', error);
     return new Response(
       JSON.stringify({ success: false, error: error instanceof Error ? error.message : 'Unknown error' }),
       { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }

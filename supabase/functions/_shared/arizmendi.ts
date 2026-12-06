@@ -31,7 +31,9 @@ export function parseArizmendiCalendar(html: string, expectedMonth: string) {
 
 export async function fetchArizmendiMenus(start: string, end: string) {
   const months = [...new Set([start.slice(0, 7), end.slice(0, 7)])];
-  const pages = await Promise.all(months.map(async month => {
+  // A window that reaches into next month often asks for a calendar the bakery
+  // hasn't posted yet. That must not cost us the month that is posted.
+  const pages = await Promise.allSettled(months.map(async month => {
     const [year, mon] = month.split('-');
     // The bakery uses POST mon/year fields; ?month=YYYY-MM is silently ignored.
     const response = await fetch(ARIZMENDI_URL, {
@@ -43,5 +45,10 @@ export async function fetchArizmendiMenus(start: string, end: string) {
     if (!response.ok) throw new Error(`Arizmendi [${response.status}]`);
     return parseArizmendiCalendar(await response.text(), month);
   }));
-  return pages.flat().filter(menu => menu.menu_date >= start && menu.menu_date <= end);
+  const ok = pages.flatMap(p => p.status === 'fulfilled' ? p.value : []);
+  const failures = pages.flatMap(p => p.status === 'rejected' ? [p.reason instanceof Error ? p.reason.message : String(p.reason)] : []);
+  for (const f of failures) console.warn(`Arizmendi month skipped: ${f}`);
+  // Only the first month (the one containing today) is required.
+  if (pages[0].status === 'rejected') throw new Error(failures[0]);
+  return ok.filter(menu => menu.menu_date >= start && menu.menu_date <= end);
 }

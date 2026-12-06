@@ -1,6 +1,7 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.3";
 import { isLikelyDuplicate, titleSimilarity, backfillFields, canonicalVenue } from "../_shared/event-identity.ts";
+import { isValidDate, normalizeClock, pacificTimestamp } from "../_shared/time.ts";
 
 
 const corsHeaders = {
@@ -133,9 +134,29 @@ serve(async (req) => {
         );
       }
 
+      // Only known columns, and clock times ("19:00") become Pacific
+      // timestamps here so no caller has to get the offset right.
+      const allowed = ['title', 'location', 'event_date', 'start_time', 'end_time', 'description', 'event_type', 'source_url', 'status', 'archived'];
+      const clean: Record<string, unknown> = {};
+      for (const key of allowed) if (key in updates) clean[key] = updates[key];
+      if ('start_time' in clean || 'end_time' in clean) {
+        let date = clean.event_date as string | undefined;
+        if (!isValidDate(date)) {
+          const { data: current, error: currentError } = await supabase.from('events').select('event_date').eq('id', eventId).single();
+          if (currentError) throw currentError;
+          date = current.event_date;
+        }
+        for (const key of ['start_time', 'end_time']) {
+          const clock = normalizeClock(clean[key]);
+          if (typeof clean[key] === 'string' && (clean[key] as string).length <= 8 && clock) clean[key] = pacificTimestamp(date!, clock);
+          else if (clean[key] === '') clean[key] = null;
+        }
+        if (clean.start_time === null) delete clean.start_time;
+      }
+
       const { data, error } = await supabase
         .from('events')
-        .update(updates)
+        .update(clean)
         .eq('id', eventId)
         .select()
         .single();

@@ -49,3 +49,6 @@ verify_jwt = false
 verify_jwt = false
 
 
+
+[functions.quick-add-event]
+verify_jwt = false

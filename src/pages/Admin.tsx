@@ -13,6 +13,7 @@ import { CheckCircle, XCircle, Lock, Image as ImageIcon, Mail, Archive, Sparkles
 import { FlyerImageDialog } from "@/components/FlyerImageDialog";
 import { EventConfirmationDialog } from "@/components/EventConfirmationDialog";
 import { DuplicateReview } from "@/components/admin/DuplicateReview";
+import { QuickAdd } from "@/components/admin/QuickAdd";
 
 
 interface PendingEvent {
@@ -246,19 +247,26 @@ export default function Admin() {
   const handleConfirmScannedEvent = async (eventData: any) => {
     setIsLoading(true);
     try {
-      // Update the event with the edited data
-      const { error } = await supabase
-        .from('events')
-        .update({
-          title: eventData.title,
-          location: eventData.location,
-          event_date: eventData.event_date,
-          start_time: `${eventData.event_date}T${eventData.start_time}:00`,
-          end_time: eventData.end_time ? `${eventData.event_date}T${eventData.end_time}:00` : null,
-          description: eventData.description,
-          event_type: eventData.event_type,
-        })
-        .eq('id', scannedEventData.id);
+      // Save through the admin function: it checks the password and stamps
+      // the clock times as Pacific time. (A direct table update from here
+      // stored them as UTC, hours off.)
+      const storedPassword = sessionStorage.getItem("admin_password") || password;
+      const { error } = await supabase.functions.invoke('manage-events', {
+        body: {
+          action: 'update-event',
+          eventId: scannedEventData.id,
+          password: storedPassword,
+          updates: {
+            title: eventData.title,
+            location: eventData.location,
+            event_date: eventData.event_date,
+            start_time: eventData.start_time,
+            end_time: eventData.end_time || '',
+            description: eventData.description,
+            event_type: eventData.event_type,
+          },
+        },
+      });
 
       if (error) throw error;
 
@@ -348,6 +356,8 @@ export default function Admin() {
             Logout
           </Button>
         </div>
+
+        <QuickAdd onPublished={loadPendingEvents} />
 
         <Tabs defaultValue="events" className="w-full">
           <TabsList className="grid w-full grid-cols-4">

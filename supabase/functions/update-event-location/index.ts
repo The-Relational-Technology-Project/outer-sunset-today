@@ -1,9 +1,10 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.3";
+import { isAuthorizedWrite, unauthorized } from "../_shared/auth.ts";
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-api-key',
 };
 
 serve(async (req) => {
@@ -12,7 +13,12 @@ serve(async (req) => {
   }
 
   try {
-    const { eventId, location } = await req.json();
+    const body = await req.json();
+    if (!isAuthorizedWrite(req, body)) return unauthorized(corsHeaders);
+    const { eventId, location } = body;
+    if (!eventId || typeof location !== 'string' || !location.trim()) {
+      return new Response(JSON.stringify({ error: 'eventId and location required' }), { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+    }
 
     const supabaseUrl = Deno.env.get('SUPABASE_URL')!;
     const supabaseServiceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;

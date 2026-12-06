@@ -135,23 +135,31 @@ export function occurrences(ev: RawEvent, from: string, to: string): string[] {
   return out;
 }
 
-// Words after the em dash that describe the schedule, not the event itself.
-const NON_TITLE_SUFFIX = /^(doors|every|weekly|monthly|mondays|tuesdays|wednesdays|thursdays|fridays|saturdays|sundays|weekends)\b/i;
+// Words after the em dash that describe the schedule or the fine print, not the event itself.
+const NON_TITLE_SUFFIX = /^(doors|every|weekly|monthly|daily|(mon|tues|wednes|thurs|fri|satur|sun)days?|weekends?|lineup|line-up|drop[\s-]?off|pick[\s-]?up|night \d|day \d|part \d)\b/i;
+// A prefix that names a series, so the part after the dash is the real title.
+const SERIES_PREFIX = /\b20\d\d\b|\bseason\b|\bseries\b/i;
 
-/** "Movies in McCoppin 2026 — Bad Guys 2" → "Bad Guys 2"; keep "After School Drama — Wednesdays" as "After School Drama". */
+/**
+ * "Movies in McCoppin 2026 — Bad Guys 2" → "Bad Guys 2" (a series and its entry).
+ * Otherwise the part before the dash is the title: "Sunset Holiday Mercantile —
+ * Saturday" stays "Sunset Holiday Mercantile", never "Saturday".
+ */
 export function cleanBoardTitle(summary: string): { title: string; umbrella: boolean } {
   const parts = summary.split(/\s+[—–]\s+/);
   if (parts.length < 2) return { title: summary.trim(), umbrella: false };
   const prefix = parts[0].trim();
   const rest = parts.slice(1).join(' — ').trim();
-  if (NON_TITLE_SUFFIX.test(rest)) return { title: prefix, umbrella: false };
   // Drop a dangling "(" left by the feed's own truncation.
-  return { title: rest.replace(/\s*\([^)]*$/, '').trim(), umbrella: true };
+  const entry = rest.replace(/\s*\([^)]*$/, '').trim();
+  const realEntry = entry.length >= 3 && !NON_TITLE_SUFFIX.test(entry);
+  if (SERIES_PREFIX.test(prefix) && realEntry) return { title: entry, umbrella: true };
+  return { title: prefix, umbrella: false };
 }
 
 // Outer/Inner Sunset + Outer Richmond. Location must be in San Francisco and
 // mention a neighborhood street, landmark, or ZIP.
-const IN_AREA = /\b(9411[68]|9412[12]|judah|irving|noriega|taraval|ortega|quintara|kirkham|lawton|moraga|pacheco|santiago|rivera|vicente|wawona|lincoln|great highway|ocean beach|sunset|mccoppin|clement|balboa|cabrillo|fulton|anza|geary|golden gate park|(?:[89]|[1-4]\d)(?:st|nd|rd|th) ave)/i;
+const IN_AREA = /\b(9411[68]|9412[12]|judah|irving|noriega|taraval|ortega|quintara|kirkham|lawton|moraga|pacheco|santiago|rivera|vicente|wawona|lincoln|great highway|la playa|ulloa|sloat|ocean beach|java beach|sunset|mccoppin|clement|balboa|cabrillo|fulton|anza|geary|golden gate park|(?:[89]|[1-4]\d)(?:st|nd|rd|th) ave)/i;
 
 export function inCoverageArea(location: string): boolean {
   const l = location.toLowerCase();

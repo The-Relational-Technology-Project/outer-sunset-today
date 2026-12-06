@@ -34,6 +34,10 @@ const VENUE_ALIASES: VenueAlias[] = [
   { canonical: 'Arizmendi Bakery', patterns: [/arizmendi/] },
   { canonical: 'McCoppin Square', patterns: [/mccoppin/] },
   { canonical: 'Earthfire Arts', patterns: [/earthfire/] },
+  { canonical: 'County Fair Building', patterns: [/county\s*fair\s*(building|bldg)/, /hall\s*of\s*flowers/] },
+  { canonical: 'Sunset Commons', patterns: [/sunset\s*commons/, /1600\s*irving/] },
+  { canonical: 'Sunset Library', patterns: [/sunset\s*(branch\s*)?library/, /1305\s*18th/] },
+  { canonical: 'Garden for the Environment', patterns: [/garden\s*for\s*the\s*environment/, /1590\s*7th/] },
 ];
 
 /** Collapse a free-form location string onto a canonical venue name. */
@@ -52,10 +56,50 @@ export function venueKey(location: string): string {
   return canonicalVenue(location).toLowerCase();
 }
 
+// Words that say nothing about which venue a location string names.
+const VENUE_NOISE = new Set([
+  'the', 'a', 'at', 'of', 'and', 'in', 'on', 'near', 'between', 'corner', 'next', 'to',
+  'sf', 'san', 'francisco', 'ca', 'california',
+  'st', 'street', 'ave', 'avenue', 'blvd', 'way', 'dr', 'drive',
+  'sunset', 'outer', 'inner', 'richmond', 'district', 'neighborhood',
+  'branch', 'library', 'cafe', 'park', 'center', 'community', 'hall', 'room',
+]);
+
+function venueTokens(location: string): Set<string> {
+  return new Set(
+    (location || '').toLowerCase().replace(/['’]/g, '').split(/[^a-z0-9]+/)
+      .filter((w) => w.length > 1 && !VENUE_NOISE.has(w) && !/^9\d{4}$/.test(w)),
+  );
+}
+
+/**
+ * True when two location strings name the same place: the same canonical venue,
+ * or enough distinctive words in common ("SF County Fair Building" and
+ * "San Francisco County Fair Building", or a bare address and "Venue, address").
+ */
+export function sameVenue(aLocation: string, bLocation: string): boolean {
+  if (venueKey(aLocation) === venueKey(bLocation)) return true;
+  const a = venueTokens(aLocation);
+  const b = venueTokens(bLocation);
+  if (a.size === 0 || b.size === 0) return false;
+  let shared = 0;
+  for (const t of a) if (b.has(t)) shared++;
+  return shared >= 2 && shared / Math.min(a.size, b.size) >= 0.6;
+}
+
+function sharedTitleTokens(a: ComparableEvent, b: ComparableEvent): number {
+  // Venue words stay in: for an event named after its area they are the title.
+  const at = new Set(titleTokens(a.title));
+  const bt = new Set(titleTokens(b.title));
+  let shared = 0;
+  for (const t of at) if (bt.has(t)) shared++;
+  return shared;
+}
+
 const STOPWORDS = new Set([
   'the', 'a', 'an', 'and', 'at', 'in', 'on', 'of', 'for', 'with', 'to', 'by',
   'presents', 'present', 'night', 'event', 'sf', 'san', 'francisco', 'free',
-  'weekly', 'monthly', 'annual', 'w', 'featuring', 'feat',
+  'weekly', 'monthly', 'annual', 'w', 'featuring', 'feat', 'sfs',
 ]);
 
 /** Normalize a title into comparable tokens (venue name removed). */
@@ -71,7 +115,7 @@ export function titleTokens(title: string, location = ''): string[] {
     .replace(/[^a-z0-9]+/g, ' ')
     .split(' ')
     .map((w) => w.trim())
-    .filter((w) => w.length > 1 && !STOPWORDS.has(w))
+    .filter((w) => w.length > 1 && !STOPWORDS.has(w) && !/^20\d\d$/.test(w) && !/^\d+(st|nd|rd|th)$/.test(w))
     // Light plural stemming so "Games + Pie Night" matches "Game and Pie Night".
     .map((w) => (w.length > 3 && w.endsWith('s') && !w.endsWith('ss') ? w.slice(0, -1) : w));
 }
@@ -157,6 +201,9 @@ function minutesOfDay(startTime?: string | null): number | null {
 
 export const TIME_WINDOW_MINUTES = 90;
 export const TITLE_MATCH_THRESHOLD = 0.7;
+export const CROSS_VENUE_WINDOW_MINUTES = 15;
+export const CROSS_VENUE_MIN_SHARED_WORDS = 3;
+export const CROSS_VENUE_TITLE_THRESHOLD = 0.8;
 
 /**
  * True when two events are almost certainly the same listing:
@@ -167,11 +214,26 @@ export function isLikelyDuplicate(a: ComparableEvent, b: ComparableEvent): boole
   a = normalizeEventIdentity(a);
   b = normalizeEventIdentity(b);
   if (a.event_date !== b.event_date) return false;
-  if (venueKey(a.location) !== venueKey(b.location)) return false;
   if (a.title === 'Sunset Dunes Community Cleanup' && b.title === a.title && a.location !== b.location) return false;
 
   const aMin = minutesOfDay(a.start_time);
   const bMin = minutesOfDay(b.start_time);
+
+  if (!sameVenue(a.location, b.location)) {
+    // Neighborhood-wide events (a holiday stroll, a street fair) get listed
+    // under whichever address each source happens to print. Different venue
+    // strings only count as one event when the start time agrees and the
+    // titles share several distinctive words; two libraries each running
+    // "Storytime: For Families" at 10:30 stay separate.
+    // That only applies when one side names an area rather than an address
+    // ("Inner Sunset", "Great Highway"). Two specific addresses are two places;
+    // we don't guess that a publisher printed the wrong one.
+    if (/\d/.test(a.location) && /\d/.test(b.location)) return false;
+    if (aMin === null || bMin === null || Math.abs(aMin - bMin) > CROSS_VENUE_WINDOW_MINUTES) return false;
+    return sharedTitleTokens(a, b) >= CROSS_VENUE_MIN_SHARED_WORDS &&
+      titleSimilarity(a.title, b.title) >= CROSS_VENUE_TITLE_THRESHOLD;
+  }
+
   if (aMin !== null && bMin !== null && Math.abs(aMin - bMin) > TIME_WINDOW_MINUTES) return false;
 
   // A market's named celebration replaces its routine listing for that day.

@@ -1,5 +1,8 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from 'jsr:@supabase/supabase-js@2';
+import { isValidDate, normalizeClock, pacificTimestamp, pacificToday } from "../_shared/time.ts";
+import { EVENT_TYPES, normalizeEventType } from "../_shared/extracted-events.ts";
+import { AiUnavailable, chat } from "../_shared/ai.ts";
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -73,21 +76,11 @@ serve(async (req) => {
 
     console.log('Scanning event flyer with AI...');
 
-    const LOVABLE_API_KEY = Deno.env.get('LOVABLE_API_KEY');
-    if (!LOVABLE_API_KEY) {
-      throw new Error('LOVABLE_API_KEY not configured');
-    }
-
     // Call Lovable AI with vision to extract event details
-    const aiResponse = await fetch('https://ai.gateway.lovable.dev/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${LOVABLE_API_KEY}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: 'google/gemini-2.5-flash',
-        messages: [
+    let aiData: any;
+    try {
+      ({ raw: aiData } = await chat(
+        [
           {
             role: 'system',
             content: 'You are an expert at extracting event information from flyers and posters. Extract all relevant details accurately.'
@@ -97,7 +90,7 @@ serve(async (req) => {
             content: [
               {
                 type: 'text',
-                text: 'Extract the event details from this flyer. Provide the title, location (street address or venue name), date (in YYYY-MM-DD format), start time (in HH:MM format, 24-hour), end time if shown (in HH:MM format), description of what the event is about, and event type (choose from: community, arts, food, sports, education, family, music, or other).'
+                text: `Extract the event details from this flyer. Today is ${pacificToday()} (Pacific Time); a flyer that prints no year means the next occurrence of that date. Provide the title, location (street address or venue name), date (in YYYY-MM-DD format), start time (in HH:MM format, 24-hour, exactly as printed), end time if shown (in HH:MM format), a description of what the event is about, and event type (choose from: ${EVENT_TYPES.join(', ')}). Copy what the flyer says; do not guess details it does not show.`
               },
               {
                 type: 'image_url',
@@ -108,6 +101,7 @@ serve(async (req) => {
             ]
           }
         ],
+        { extra: {
         tools: [
           {
             type: 'function',
@@ -125,7 +119,7 @@ serve(async (req) => {
                   description: { type: 'string', description: 'Brief description of the event' },
                   event_type: { 
                     type: 'string', 
-                    enum: ['community', 'arts', 'food', 'sports', 'education', 'family', 'music', 'other'],
+                    enum: [...EVENT_TYPES],
                     description: 'Category that best fits the event'
                   }
                 },
@@ -136,24 +130,17 @@ serve(async (req) => {
           }
         ],
         tool_choice: { type: 'function', function: { name: 'extract_event_details' } }
-      }),
-    });
-
-    if (!aiResponse.ok) {
-      const errorText = await aiResponse.text();
-      console.error('AI API error:', errorText);
-      
-      if (aiResponse.status === 429) {
+        } },
+      ));
+    } catch (err) {
+      if (err instanceof AiUnavailable && err.status === 429) {
         return new Response(
           JSON.stringify({ error: 'Rate limit exceeded. Please try again later.' }),
           { status: 429, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
         );
       }
-      
-      throw new Error(`AI API error: ${errorText}`);
+      throw err;
     }
-
-    const aiData = await aiResponse.json();
     console.log('AI response:', JSON.stringify(aiData));
 
     // Extract the function call result
@@ -165,12 +152,19 @@ serve(async (req) => {
     const eventDetails = JSON.parse(toolCall.function.arguments);
     console.log('Extracted event details:', eventDetails);
 
-    // Create ISO timestamp for start_time
-    const startDateTime = new Date(`${eventDetails.event_date}T${eventDetails.start_time}`);
-    let endDateTime = null;
-    if (eventDetails.end_time) {
-      endDateTime = new Date(`${eventDetails.event_date}T${eventDetails.end_time}`);
+    // The flyer's times are Pacific wall-clock times. This function runs in
+    // UTC, so they must be stamped with the Pacific offset, not parsed bare
+    // (which used to publish a 7pm event at 11am).
+    const startClock = normalizeClock(eventDetails.start_time);
+    const endClock = eventDetails.end_time ? normalizeClock(eventDetails.end_time) : null;
+    if (!isValidDate(eventDetails.event_date) || !startClock) {
+      throw new Error(`Could not read a date and start time from this flyer (got "${eventDetails.event_date}" "${eventDetails.start_time}"). Add the event by hand instead.`);
     }
+    eventDetails.start_time = startClock;
+    eventDetails.end_time = endClock || '';
+    eventDetails.event_type = normalizeEventType(eventDetails.event_type);
+    const startTimestamp = pacificTimestamp(eventDetails.event_date, startClock);
+    const endTimestamp = endClock ? pacificTimestamp(eventDetails.event_date, endClock) : null;
 
     const { data: event, error: eventError } = await supabaseAdmin
       .from('events')
@@ -178,8 +172,8 @@ serve(async (req) => {
         title: eventDetails.title,
         location: eventDetails.location,
         event_date: eventDetails.event_date,
-        start_time: startDateTime.toISOString(),
-        end_time: endDateTime ? endDateTime.toISOString() : null,
+        start_time: startTimestamp,
+        end_time: endTimestamp,
         description: eventDetails.description,
         event_type: eventDetails.event_type,
         status: 'pending'

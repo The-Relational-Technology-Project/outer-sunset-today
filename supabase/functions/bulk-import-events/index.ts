@@ -1,6 +1,7 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { isLikelyDuplicate, backfillFields, normalizeEventIdentity, verifiedTimeUpdates } from "../_shared/event-identity.ts";
+import { isValidDate, normalizeClock, pacificTimestamp } from "../_shared/time.ts";
 
 
 const corsHeaders = {
@@ -18,6 +19,8 @@ interface EventInput {
   event_type: string;
   source_url?: string;
   verified_calendar_times?: boolean;
+  /** 'pending' holds the event for a steward instead of publishing it. */
+  status?: string;
 }
 
 interface MenuInput {
@@ -46,22 +49,6 @@ function normalizeLocation(location: string): string {
   }
   
   return location;
-}
-
-// Returns the correct Pacific Time UTC offset ("-07:00" during PDT, "-08:00" during PST)
-// for the given YYYY-MM-DD date. Hardcoding -08:00 caused summer events to be stored
-// 1 hour late.
-function pacificOffset(dateStr: string): string {
-  const probe = new Date(`${dateStr}T12:00:00Z`);
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'America/Los_Angeles',
-    timeZoneName: 'shortOffset',
-  }).formatToParts(probe);
-  const tz = parts.find(p => p.type === 'timeZoneName')?.value ?? 'GMT-8';
-  const m = tz.match(/GMT([+-]?\d+)/);
-  const hours = m ? parseInt(m[1], 10) : -8;
-  const sign = hours < 0 ? '-' : '+';
-  return `${sign}${String(Math.abs(hours)).padStart(2, '0')}:00`;
 }
 
 serve(async (req) => {
@@ -93,6 +80,7 @@ serve(async (req) => {
     const results = {
       events: {
         inserted: 0,
+        pending: 0,
         skipped: 0,
         errors: [] as string[],
         details: [] as { title: string; status: string; id?: string; reason?: string }[]
@@ -105,6 +93,27 @@ serve(async (req) => {
       }
     };
 
+    // Load what's already on the calendar for these dates once, instead of
+    // one query per incoming event. Fail closed: if this lookup fails we
+    // import nothing rather than risk a calendar full of duplicates.
+    type Row = { id: string; title: string; location: string; event_date: string; start_time: string; end_time: string | null; description: string | null; source_url: string | null };
+    const byDate = new Map<string, Row[]>();
+    const dates = [...new Set(events.map((e) => e?.event_date).filter(isValidDate))].sort();
+    if (dates.length > 0) {
+      const { data: existingRows, error: lookupError } = await supabase
+        .from('events')
+        .select('id, title, location, event_date, start_time, end_time, description, source_url')
+        .gte('event_date', dates[0])
+        .lte('event_date', dates[dates.length - 1])
+        .eq('archived', false)
+        .limit(5000);
+      if (lookupError) throw lookupError;
+      for (const row of (existingRows || []) as Row[]) {
+        if (!byDate.has(row.event_date)) byDate.set(row.event_date, []);
+        byDate.get(row.event_date)!.push(row);
+      }
+    }
+
     // Process events
     for (const rawEvent of events) {
       const event = normalizeEventIdentity(rawEvent);
@@ -115,34 +124,31 @@ serve(async (req) => {
           results.events.details.push({ title: event.title || 'unknown', status: 'error', reason: 'missing required fields' });
           continue;
         }
+        const startClock = normalizeClock(event.start_time);
+        const endClock = event.end_time ? normalizeClock(event.end_time) : null;
+        if (!isValidDate(event.event_date) || !startClock) {
+          results.events.errors.push(`Bad date or time for event: ${event.title} (${event.event_date} ${event.start_time})`);
+          results.events.details.push({ title: event.title, status: 'error', reason: 'bad date or time' });
+          continue;
+        }
 
         // Normalize location name
         const normalizedLocation = normalizeLocation(event.location);
-        const offset = pacificOffset(event.event_date);
-        const startTime = `${event.event_date}T${event.start_time}:00${offset}`;
-        const endTime = event.end_time ? `${event.event_date}T${event.end_time}:00${offset}` : null;
+        const startTime = pacificTimestamp(event.event_date, startClock);
+        const endTime = endClock ? pacificTimestamp(event.event_date, endClock) : null;
 
-        // Fuzzy duplicate check: same date + same canonical venue + close start
-        // time + strongly overlapping title. Exact string matching missed
-        // wording/venue drift between sources.
-        const { data: sameDay, error: lookupError } = await supabase
-          .from('events')
-          .select('id, title, location, event_date, start_time, end_time, description, source_url')
-          .eq('event_date', event.event_date)
-          .eq('archived', false);
-        if (lookupError) throw lookupError;
-
+        // Fuzzy duplicate check: same date + same venue + close start time +
+        // strongly overlapping title (see _shared/event-identity.ts).
+        const sameDay = byDate.get(event.event_date) || [];
         const candidate = {
           title: event.title,
           location: normalizedLocation,
           event_date: event.event_date,
-          start_time: event.start_time,
+          start_time: startClock,
           source_url: event.source_url,
           verified_calendar_times: event.verified_calendar_times,
         };
-        const existing = (sameDay || []).find((row) =>
-          isLikelyDuplicate(row, candidate)
-        );
+        const existing = sameDay.find((row) => isLikelyDuplicate(row, candidate));
 
         if (existing) {
           // Keep the existing row, but fill in anything it's missing.
@@ -150,35 +156,35 @@ serve(async (req) => {
             ...candidate,
             source_url: event.source_url || null,
             description: event.description || null,
+            end_time: endTime,
           }), ...verifiedTimeUpdates(existing, { ...candidate, start_time: startTime, end_time: endTime }) };
           if (Object.keys(patch).length > 0) {
             await supabase.from('events').update(patch).eq('id', existing.id);
+            Object.assign(existing, patch);
           }
           results.events.skipped++;
           results.events.details.push({ title: event.title, status: 'skipped', reason: `duplicate of "${existing.title}"` });
-          console.log(`Skipped duplicate event: ${event.title} on ${event.event_date} (matches "${existing.title}")`);
           continue;
         }
 
-
-        // Parse times and create timestamps
-        const eventDate = event.event_date;
-
-        // Insert event with auto-approved status
+        // Structured sources publish straight away; anything flagged for
+        // review waits in the admin queue.
+        const status = event.status === 'pending' ? 'pending' : 'approved';
+        const row = {
+          title: event.title,
+          location: normalizedLocation,
+          event_date: event.event_date,
+          start_time: startTime,
+          end_time: endTime,
+          description: event.description || null,
+          event_type: event.event_type,
+          source_url: event.source_url || null,
+          status,
+          archived: false,
+        };
         const { data: inserted, error: insertError } = await supabase
           .from('events')
-          .insert({
-            title: event.title,
-            location: normalizedLocation,
-            event_date: eventDate,
-            start_time: startTime,
-            end_time: endTime,
-            description: event.description || null,
-            event_type: event.event_type,
-            source_url: event.source_url || null,
-            status: 'approved', // Auto-approve from n8n
-            archived: false
-          })
+          .insert(row)
           .select('id')
           .single();
 
@@ -187,9 +193,12 @@ serve(async (req) => {
           results.events.details.push({ title: event.title, status: 'error', reason: insertError.message });
           console.error(`Error inserting event ${event.title}:`, insertError);
         } else {
-          results.events.inserted++;
-          results.events.details.push({ title: event.title, status: 'inserted', id: inserted.id });
-          console.log(`Inserted event: ${event.title} (${inserted.id})`);
+          if (status === 'pending') results.events.pending++; else results.events.inserted++;
+          results.events.details.push({ title: event.title, status: status === 'pending' ? 'pending' : 'inserted', id: inserted.id });
+          // Later events in this same batch must see this one.
+          if (!byDate.has(row.event_date)) byDate.set(row.event_date, []);
+          byDate.get(row.event_date)!.push({ id: inserted.id, ...row });
+          console.log(`${status === 'pending' ? 'Held for review' : 'Inserted'}: ${event.title} (${inserted.id})`);
         }
       } catch (err) {
         const errorMessage = err instanceof Error ? err.message : 'Unknown error';
@@ -269,7 +278,7 @@ serve(async (req) => {
 
     const success = results.events.errors.length === 0 && results.menus.errors.length === 0;
     
-    console.log(`Bulk import complete. Events: ${results.events.inserted} inserted, ${results.events.skipped} skipped. Menus: ${results.menus.inserted} inserted, ${results.menus.updated} updated.`);
+    console.log(`Bulk import complete. Events: ${results.events.inserted} inserted, ${results.events.pending} held, ${results.events.skipped} skipped. Menus: ${results.menus.inserted} inserted, ${results.menus.updated} updated.`);
 
     return new Response(
       JSON.stringify({ success, ...results }),

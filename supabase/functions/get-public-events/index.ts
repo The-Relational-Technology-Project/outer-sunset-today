@@ -1,4 +1,6 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { isValidDate, pacificToday } from '../_shared/time.ts';
+import { originalSource } from '../_shared/public-events.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -8,6 +10,8 @@ const corsHeaders = {
 const API_VERSION = '0.1';
 const PUBLISHER = 'outersunset.today';
 const NEIGHBORHOOD = 'Outer Sunset, San Francisco';
+// Explicit columns: a field added to the table later is never published by accident.
+const EVENT_COLUMNS = 'id, title, start_time, end_time, description, event_type, location, created_at, source_url';
 
 Deno.serve(async (req) => {
   // Handle CORS preflight
@@ -27,7 +31,19 @@ Deno.serve(async (req) => {
     const startBefore = url.searchParams.get('start_before');
     const searchQuery = url.searchParams.get('q');
     const category = url.searchParams.get('category');
-    const limit = Math.min(parseInt(url.searchParams.get('limit') || '50'), 100);
+    const limitParam = parseInt(url.searchParams.get('limit') || '50', 10);
+    const limit = Math.min(Math.max(Number.isFinite(limitParam) ? limitParam : 50, 1), 100);
+    const offsetParam = parseInt(url.searchParams.get('offset') || '0', 10);
+    const offset = Math.min(Math.max(Number.isFinite(offsetParam) ? offsetParam : 0, 0), 10000);
+
+    const bad = (message: string) => new Response(
+      JSON.stringify({ error: message }),
+      { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+    );
+    if (startAfter && !isValidDate(startAfter)) return bad('start_after must be YYYY-MM-DD');
+    if (startBefore && !isValidDate(startBefore)) return bad('start_before must be YYYY-MM-DD');
+    if (searchQuery && /[%_,()*\\]/.test(searchQuery)) return bad('q may not contain wildcard or punctuation characters: % _ , ( ) * \\');
+    if (category && !/^[a-z]+$/i.test(category)) return bad('category must be a single word');
     const includeWeather = url.searchParams.get('include')?.includes('weather');
 
     console.log('Public events API request:', {
@@ -50,6 +66,7 @@ Deno.serve(async (req) => {
       },
       neighborhood: NEIGHBORHOOD,
       license: 'CC BY 4.0',
+      timezone: 'America/Los_Angeles',
       updated_at: new Date().toISOString(),
     };
 
@@ -57,7 +74,7 @@ Deno.serve(async (req) => {
     if (eventId) {
       const { data: event, error } = await supabase
         .from('events')
-        .select('*')
+        .select(EVENT_COLUMNS)
         .eq('id', eventId)
         .eq('status', 'approved')
         .maybeSingle();
@@ -85,18 +102,19 @@ Deno.serve(async (req) => {
     // Build query for events list
     let query = supabase
       .from('events')
-      .select('*')
+      .select(EVENT_COLUMNS)
       .eq('status', 'approved')
       .order('start_time', { ascending: true })
-      .limit(limit);
+      .order('id', { ascending: true })
+      .range(offset, offset + limit - 1);
 
     // Apply filters
     if (startAfter) {
       query = query.gte('event_date', startAfter);
     } else {
-      // Default: only future events (today onwards)
-      const today = new Date().toISOString().split('T')[0];
-      query = query.gte('event_date', today);
+      // Default: today onward, where "today" is the neighborhood's day. (A UTC
+      // date here used to drop the evening's events at 4pm Pacific.)
+      query = query.gte('event_date', pacificToday());
     }
 
     if (startBefore) {
@@ -133,6 +151,9 @@ Deno.serve(async (req) => {
     if (startBefore) filtersApplied.start_before = startBefore;
     if (category) filtersApplied.category = category;
     if (searchQuery) filtersApplied.q = searchQuery;
+    if (offset) filtersApplied.offset = String(offset);
+    // A full page means there may be more: ask again with this offset.
+    if (transformedEvents.length === limit) response.next_offset = offset + limit;
     if (Object.keys(filtersApplied).length > 0) {
       response.filters_applied = filtersApplied;
     }
@@ -196,6 +217,10 @@ function transformEvent(event: {
       publisher: PUBLISHER,
       collected_at: event.created_at,
       license: 'CC BY 4.0',
+      // Who first published this listing (Sunset Board, a venue, the library),
+      // so services built on this feed can credit them. Null for events
+      // neighbors sent to outersunset.today directly.
+      original: originalSource(event.source_url),
     },
   };
 }

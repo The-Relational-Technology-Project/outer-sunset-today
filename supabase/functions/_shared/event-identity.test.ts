@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { backfillFields, canonicalVenue, dedupeEventList, isLikelyDuplicate, normalizeEventIdentity, verifiedTimeUpdates } from './event-identity';
+import { backfillFields, canonicalVenue, dedupeEventList, isLikelyDuplicate, normalizeEventIdentity, sameVenue, verifiedTimeUpdates } from './event-identity';
 
 const market = {
   title: 'Outer Sunset Farmers Market & Mercantile',
@@ -71,4 +71,39 @@ test('official concert calendar corrects 5 PM to 4:30 PM Pacific on November 1',
   expect(verifiedTimeUpdates(a, b).start_time).toBe('2026-11-02T00:30:00Z');
   expect(verifiedTimeUpdates(a, { ...b, verified_calendar_times: false })).toEqual({});
   expect(verifiedTimeUpdates(a, { ...b, source_url: 'https://example.com/' })).toEqual({});
+});
+describe('venue and cross-venue matching (live duplicates, December 2026)', () => {
+  const day = { event_date: '2026-12-05' };
+  test('same building under different spellings is one venue', () => {
+    expect(sameVenue('SF County Fair Building', 'San Francisco County Fair Building')).toBe(true);
+    expect(sameVenue('County Fair Building, 9th Ave & Lincoln Way', 'SF County Fair Building')).toBe(true);
+    expect(sameVenue('Sunset Commons, 1600 Irving Street', 'Sunset Mercantile Emporium, 653 Irving St')).toBe(false);
+    expect(sameVenue('Ortega Branch Library, 3223 Ortega St', 'Sunset Branch Library, 1305 18th Ave')).toBe(false);
+  });
+  test('holiday mercantile listed three ways collapses to one', () => {
+    const result = dedupeEventList([
+      { ...day, title: 'Sunset Holiday Mercantile', location: 'SF County Fair Building', start_time: '11:00' },
+      { ...day, title: 'SF’s Sunset Holiday Mercantile 2026', location: 'San Francisco County Fair Building', start_time: '11:00' },
+      { ...day, title: 'Sunset Holiday Mercantile', location: 'County Fair Building, 9th Ave & Lincoln Way', start_time: '11:00' },
+    ]);
+    expect(result.unique).toHaveLength(1);
+  });
+  test('a neighborhood-wide event listed under three addresses collapses to one', () => {
+    const result = dedupeEventList([
+      { ...day, title: '6th Annual Inner Sunset Holiday Stroll', location: 'Inner Sunset', start_time: '17:00' },
+      { ...day, title: 'Inner Sunset Holiday Stroll', location: 'Inner Sunset Merchants Corridor', start_time: '17:00' },
+      { ...day, title: 'Inner Sunset Holiday Stroll', location: 'Sunset Mercantile Emporium, 653 Irving St', start_time: '17:00' },
+    ]);
+    expect(result.unique).toHaveLength(1);
+  });
+  test('the same program at two different libraries stays two events', () => {
+    const a = { ...day, title: 'Storytime: For Families', location: 'Sunset Branch Library, 1305 18th Ave', start_time: '10:30' };
+    const b = { ...day, title: 'Storytime: For Families', location: 'Ortega Branch Library, 3223 Ortega St', start_time: '10:30' };
+    expect(isLikelyDuplicate(a, b)).toBe(false);
+  });
+  test('similar titles at different venues and different times stay separate', () => {
+    const a = { ...day, title: 'Inner Sunset Holiday Stroll', location: 'Inner Sunset', start_time: '17:00' };
+    const b = { ...day, title: 'Inner Sunset Holiday Stroll Afterparty', location: 'The Riptide', start_time: '21:00' };
+    expect(isLikelyDuplicate(a, b)).toBe(false);
+  });
 });
