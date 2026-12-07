@@ -3,7 +3,7 @@ import { readFileSync } from 'fs';
 import { join } from 'path';
 import { addDays, normalizeClock, pacificOffset, pacificTimestamp, pacificToday } from './time';
 import { checkExtractedEvents, normalizeEventType, parseJsonArray } from './extracted-events';
-import { cleanBoardTitle, inCoverageArea } from './sunset-board';
+import { cleanBoardTitle, guessType, inCoverageArea } from './sunset-board';
 import { parseSfplListing } from './sfpl';
 import { eventSignals, htmlToText } from './page-text';
 import { originalSource } from './public-events';
@@ -74,6 +74,15 @@ describe('Sunset Board', () => {
     expect(cleanBoardTitle('Stuffie Sleepover — Drop off stuffies').title).toBe('Stuffie Sleepover');
     expect(cleanBoardTitle('Movies in McCoppin 2026 — Bad Guys 2')).toEqual({ title: 'Bad Guys 2', umbrella: true });
     expect(cleanBoardTitle('Sunset Run Club').title).toBe('Sunset Run Club');
+  });
+  test('category comes from the event, not the venue name or a word fragment', () => {
+    expect(guessType('Friends Film Fest A night of short films at Sunset Village Music Hall')).toBe('art');
+    expect(guessType('Holiday Party Come celebrate, starts at 6')).toBe('community');
+    expect(guessType('Singer-Songwriters at Sunset Village Music Hall')).toBe('music');
+    expect(guessType('WAVEZ a night of live electronic music')).toBe('music');
+    expect(guessType('Sunset Run Club')).toBe('wellness');
+    expect(guessType('Outer Sunset Farmers Market & Mercantile')).toBe('market');
+    expect(guessType('Movies in McCoppin family movie night')).toBe('family');
   });
   test('coverage area knows the beach end of the neighborhood', () => {
     expect(inCoverageArea('Java Beach Cafe, 1396 La Playa St, San Francisco, CA')).toBe(true);

@@ -170,13 +170,20 @@ export function inCoverageArea(location: string): boolean {
 // Listings the editor asked us not to carry.
 const EXCLUDED_TITLES = /baby and me pilates/i;
 
-function guessType(text: string): string {
-  const t = text.toLowerCase();
-  if (/kid|family|trick or treat|toddler|baby|after school|movie/.test(t)) return 'family';
-  if (/music|band|dj|concert|jam|open mic|dance/.test(t)) return 'music';
-  if (/pilates|yoga|fitness|wellness/.test(t)) return 'wellness';
-  if (/art|craft|pottery|paint|drama|theater|studio/.test(t)) return 'art';
-  if (/market|food|flea|farmers/.test(t)) return 'food';
+// Whole words only, and never the venue's own name: a film festival held at
+// "Sunset Village Music Hall" is not live music, and "party" is not "art".
+export function guessType(text: string): string {
+  const t = text.toLowerCase().replace(/music hall|art room|dance garden|art studio/g, ' ');
+  const has = (words: string) => new RegExp(`\\b(?:${words})\\b`).test(t);
+  if (has('kids?|family|families|trick or treat|toddlers?|bab(?:y|ies)|after school|storytime|stuffies?')) return 'family';
+  if (has('films?|movies?|screening|cinema|drama|theat(?:er|re)|poetry|book|author|reading')) return 'art';
+  if (has('music|bands?|djs?|concert|jam|open mic|singer|songwriters?|choir|live set')) return 'music';
+  if (has('pilates|yoga|fitness|wellness|meditation|run club|flow')) return 'wellness';
+  if (has('volunteer|cleanup|clean-up|workday')) return 'volunteer';
+  if (has('arts?|crafts?|crafternoon|pottery|paint(?:ing)?|studio|gallery')) return 'art';
+  if (has('farmers|flea|mercantile|market|sale')) return 'market';
+  if (has('food|pizza|potluck|dinner|brunch')) return 'food';
+  if (has('dance|dancing')) return 'music';
   return 'community';
 }
 
