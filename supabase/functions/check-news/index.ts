@@ -208,11 +208,11 @@ Return 1–4 articles, ordered best first. If only 1 story clears the bar, retur
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
-      model: "claude-sonnet-4-5-20250929",
+      model: "claude-sonnet-5-5",
       max_tokens: 2048,
       system: systemPrompt,
       messages: [
-        { role: "user", content: `Analyze these articles for Outer Sunset/Richmond relevance:\n\n${articlesText}` },
+        { role: "user", content: `Analyze these articles for Outer Sunset/Richmond relevance, then call the submit_curated_news tool with your results (do not reply in plain text):\n\n${articlesText}` },
       ],
       tools: [
         {
@@ -241,14 +241,14 @@ Return 1–4 articles, ordered best first. If only 1 story clears the bar, retur
           },
         },
       ],
-      tool_choice: { type: "tool", name: "submit_curated_news" },
+      tool_choice: { type: "auto" },
     }),
   });
 
   if (!response.ok) {
     const errText = await response.text();
     console.error("Claude API error:", response.status, errText);
-    throw new Error(`Claude API error: ${response.status}`);
+    throw new Error(`Claude API error: ${response.status}: ${errText.slice(0, 500)}`);
   }
 
   const data = await response.json();
